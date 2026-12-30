@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.0
+# Media Integrity Checker v0.1.1
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -25,7 +25,7 @@ In Settings → Plugins, configure **Scan roots** if the entire mounted director
 | Apply integrity review tags | Explicitly apply tags from a complete full scan to current indexed scenes and images. |
 | Export latest reports | Recreate reports from checkpointed full and quick results, including partial runs. |
 
-For a new installation, use Full integrity check. A large library may take days. One file is processed at a time, with two CPU decoding threads by default; GPU acceleration is not used. Cache identity uses file device, inode, length, mtime, ctime and validation rules version. This is not a hash baseline: use Fresh full integrity check for periodic disk revalidation even if timestamps are unchanged.
+For a new installation, use Full integrity check. The database cross-check queries only indexed scenes and images matching the configured directory roots (v0.1.1 onward). The log separately reports matching indexed object counts and the physical file inventory. A large library may take days. One file is processed at a time, with two CPU decoding threads by default; GPU acceleration is not used. Cache identity uses file device, inode, length, mtime, ctime and validation rules version. This is not a hash baseline: use Fresh full integrity check for periodic disk revalidation even if timestamps are unchanged.
 
 Stop the task from Stash to interrupt it. Each finished file is committed to SQLite. Stash may kill the plugin abruptly, so a report may not be refreshed until Export latest reports or a resumed scan. The current in-progress file is not cached as completed. Do not run multiple copies at once; a lock protects the checkpoint.
 

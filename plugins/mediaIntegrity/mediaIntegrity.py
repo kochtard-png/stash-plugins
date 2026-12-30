@@ -138,16 +138,26 @@ class Stash:
         config = data["configuration"]
         return config["general"], (config.get("plugins") or {}).get(PLUGIN, {}) or {}
 
-    def objects(self, kind):
+    def objects(self, kind, roots):
+        # Stash v0.32 supports path MATCHES_REGEX on both scene and image filters.
+        # Match an absolute directory boundary, not just a substring; escape
+        # regex metacharacters (Go regexp accepts the standard escaped syntax).
+        metacharacters = set(r"\.^$|?*+()[]{}")
+        escaped = ["".join("\\" + c if c in metacharacters else c for c in root.rstrip("/")) for root in roots]
+        pattern = "^(" + "|".join(escaped) + ")/"
+        scope = {"value": pattern, "modifier": "MATCHES_REGEX"}
         if kind == "scene":
-            query = """query($filter:FindFilterType!){findScenes(filter:$filter){count scenes{id files{path zip_file{path}} tags{id name}}}}"""
+            query = """query($filter:FindFilterType!,$scope:SceneFilterType!){findScenes(filter:$filter,scene_filter:$scope){count scenes{id files{path zip_file{path}} tags{id name}}}}"""
             key, items = "findScenes", "scenes"
         else:
-            query = """query($filter:FindFilterType!){findImages(filter:$filter){count images{id visual_files{... on ImageFile{path zip_file{path}} ... on VideoFile{path zip_file{path}}} tags{id name}}}}"""
+            query = """query($filter:FindFilterType!,$scope:ImageFilterType!){findImages(filter:$filter,image_filter:$scope){count images{id visual_files{... on ImageFile{path zip_file{path}} ... on VideoFile{path zip_file{path}}} tags{id name}}}}"""
             key, items = "findImages", "images"
         page = 1
         while True:
-            data = self.gql(query, {"filter":{"page":page,"per_page":500,"sort":"id","direction":"ASC"}})[key]
+            data = self.gql(query, {"filter":{"page":page,"per_page":500,"sort":"id","direction":"ASC"},
+                                    "scope":{"path":scope}})[key]
+            if page == 1:
+                log(f"Stash index: {data['count']:,} {kind} entries matching scan roots")
             batch = data[items]
             for obj in batch:
                 yield obj
@@ -419,12 +429,12 @@ def inventory(store, roots, api, mode, run):
                     db.commit();log(f"Enumerated {files:,} files")
             db.commit()
     # Database entries can refer to nonexistent files that a directory walk misses.
-    # Index the entire object catalog in pages, keeping only paths within selected roots.
+    # Query matching indexed objects only, then independently enforce the root boundary.
     index_complete=True
     try:
         for kind in ("scene","image"):
             n=0
-            for obj in api.objects(kind):
+            for obj in api.objects(kind, roots):
                 for path in paths_of(obj,kind):
                     if not any(inside(path,root) for root in roots):
                         continue
@@ -456,6 +466,7 @@ def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout):
     db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?,0,0,0,0,0,0)",
                (mode,run,json.dumps(roots),now()))
     db.commit()
+    log("Scan roots: " + "; ".join(roots))
     progress(0)
     try:
         skipped,errors,index_complete=inventory(store,roots,api,mode,run)
@@ -539,7 +550,8 @@ def apply_tags(store,api,tag_passed=False):
     if not row or not row[1] or not row[2]:
         raise RuntimeError("Tagging requires a complete full scan with a successful Stash index cross-check")
     run=row[0]
-    if not all(os.path.isdir(root) for root in json.loads(row[3])):
+    roots=json.loads(row[3])
+    if not all(os.path.isdir(root) for root in roots):
         raise RuntimeError("A previously scanned root is no longer available; rescan before tagging")
     # Read fresh object metadata (not a stale tag list from the scan), then use
     # additive/removal mutations to avoid replacing unrelated user tags.
@@ -553,7 +565,7 @@ def apply_tags(store,api,tag_passed=False):
         groups.clear()
     for kind in ("scene","image"):
         n=0
-        for obj in api.objects(kind):
+        for obj in api.objects(kind, roots):
             paths=paths_of(obj,kind)
             statuses=[fresh_status(store,p,run) for p in paths]
             if not statuses or any(s is None for s in statuses):

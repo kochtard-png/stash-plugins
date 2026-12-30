@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,9 @@ class Check(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = pathlib.Path(self.tmp.name)
         self.vid = self.base/"vids"; self.vid.mkdir()
-        self.pic = self.base/"pics"; self.pic.mkdir()
+        self.pic = self.base/"pics (test)"; self.pic.mkdir()
+        self.outside = self.base/"pics (test)-backup"; self.outside.mkdir()
+        (self.outside/"unrelated.png").write_bytes(b"not media")
         self.config = self.base/"config"; self.config.mkdir()
         subprocess.run([FFMPEG,"-hide_banner","-loglevel","error","-f","lavfi","-i","testsrc2=size=128x96:rate=10",
                         "-t","1","-c:v","mpeg4",str(self.vid/"good.mp4")],check=True)
@@ -43,11 +46,13 @@ class Check(unittest.TestCase):
         def file_obj(p): return {"path":str(p),"zip_file":None}
         self.scenes=[{"id":"1","files":[file_obj(self.vid/"good.mp4")],"tags":[self.user_tag.copy()]},
                      {"id":"2","files":[file_obj(self.vid/"broken.mp4")],"tags":[self.user_tag.copy()]},
-                     {"id":"3","files":[file_obj(self.vid/"missing.mp4")],"tags":[]}]
+                     {"id":"3","files":[file_obj(self.vid/"missing.mp4")],"tags":[]},
+                     {"id":"4","files":[file_obj(self.outside/"other.mp4")],"tags":[]}]
         self.images=[{"id":"1","visual_files":[file_obj(self.pic/"good.png")],"tags":[]},
                      {"id":"2","visual_files":[file_obj(self.pic/"broken.png")],"tags":[]},
                      {"id":"3","visual_files":[file_obj(self.pic/"empty.jpg")],"tags":[]},
-                     {"id":"4","visual_files":[{"path":str(self.pic/"gallery.zip"/"image.png"),"zip_file":{"path":str(self.pic/"gallery.zip")}}],"tags":[]}]
+                     {"id":"4","visual_files":[{"path":str(self.pic/"gallery.zip"/"image.png"),"zip_file":{"path":str(self.pic/"gallery.zip")}}],"tags":[]},
+                     {"id":"5","visual_files":[file_obj(self.outside/"unrelated.png")],"tags":[]}]
         owner=self
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self,*_): pass
@@ -61,6 +66,11 @@ class Check(unittest.TestCase):
                         "ffmpegPath":FFMPEG,"ffprobePath":FFPROBE},"plugins":{"mediaIntegrity":owner.settings}}}
                 elif "findScenes" in query or "findImages" in query:
                     kind,key,objs=("findScenes","scenes",owner.scenes) if "findScenes" in query else ("findImages","images",owner.images)
+                    criterion=v["scope"]["path"]
+                    assert criterion["modifier"]=="MATCHES_REGEX"
+                    assert ("scene_filter:$scope" if key=="scenes" else "image_filter:$scope") in query
+                    files_key = "files" if key=="scenes" else "visual_files"
+                    objs=[obj for obj in objs if any(re.search(criterion["value"], f["path"]) for f in obj[files_key])]
                     page=v["filter"]["page"];per=v["filter"]["per_page"]
                     result={kind:{"count":len(objs),key:objs[(page-1)*per:page*per]}}
                 elif "findTags" in query:
@@ -117,6 +127,8 @@ class Check(unittest.TestCase):
     def test_full_quick_resume_retry_tags(self):
         output,logs=self.run_plugin("full")
         self.assertTrue(output["complete"])
+        self.assertIn("Stash index: 3 scene entries matching scan roots",logs)
+        self.assertIn("Stash index: 4 image entries matching scan roots",logs)
         self.assertEqual(output["files"],9)
         self.assertEqual(output["flagged"],4)
         self.assertEqual(output["results"]["DECODE_OK"],3)
@@ -137,6 +149,8 @@ class Check(unittest.TestCase):
         self.assertEqual({t["name"] for t in self.scenes[1]["tags"]},{"Personal tag","Media Integrity: Suspected Corrupt"})
         self.assertEqual({t["name"] for t in self.scenes[2]["tags"]},{"Media Integrity: Missing File"})
         self.assertEqual({t["name"] for t in self.scenes[0]["tags"]},{"Personal tag"})
+        self.assertFalse(self.scenes[3]["tags"])
+        self.assertFalse(self.images[4]["tags"])
         # Only intentional test repair changes bytes; the plugin itself must not.
         for p,original in self.originals.items():
             self.assertEqual(p.read_bytes(),original)
