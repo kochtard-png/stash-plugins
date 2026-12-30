@@ -1,0 +1,54 @@
+/* Lightweight route/render smoke tests with mocked Stash PluginApi.
+   A running Stash instance is still required for end-to-end UI verification. */
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const vm=require("node:vm");
+const path=require("node:path");
+let route,render,patches={},values=[],updates=[],effects=[],index=0,request;
+const client={mutate:args=>{request=args;return Promise.resolve({data:{runPluginOperation:{rows:[],matching:0}}});}};
+const React={
+  Fragment:"fragment",
+  createElement:(tag,props,...children)=>({tag,props:props||{},children}),
+  useState:initial=>{const i=index++;return [i<values.length?values[i]:initial,value=>updates.push([i,value])];},
+  useEffect:fn=>effects.push(fn)
+};
+const api={React,libraries:{ReactRouterDOM:{Link:"Link",NavLink:"NavLink"},Apollo:{useApolloClient:()=>client,gql:parts=>parts.join("")}},
+  register:{route:(p,r)=>{route=p;render=r;}},patch:{before:(name,fn)=>patches[name]=fn}};
+vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../plugins/mediaIntegrity/mediaIntegrity.js"),"utf8"),{window:{PluginApi:api},Intl,Date,console});
+assert.equal(route,"/plugin/media-integrity");
+assert.ok(patches["MainNavBar.UtilityItems"]);
+assert.ok(patches.SettingsToolsSection);
+function tree(state){values=state;index=0;updates=[];effects=[];return render();}
+function flatten(v){
+ if(v==null||typeof v==="boolean")return "";
+ if(Array.isArray(v))return v.map(flatten).join(" ");
+ if(typeof v==="object")return flatten(v.children);
+ return String(v);
+}
+function nodes(v,tag){
+ if(!v||typeof v!=="object")return [];
+ if(Array.isArray(v))return v.flatMap(x=>nodes(x,tag));
+ return [...(v.tag===tag?[v]:[]),...nodes(v.children,tag)];
+}
+const base=["full","review","","",1,0,null,true,""];
+assert.match(flatten(tree(base)),/Loading checkpoint/);
+effects[0]();
+assert.equal(request.variables.args.action,"review");
+assert.equal(request.variables.args.mode,"full");
+assert.match(request.mutation,/runPluginOperation/);
+assert.match(flatten(tree(["full","review","","",1,0,{scan:null,rows:[],matching:0,page:1,page_size:50},false,""])),/No results yet/);
+const data={scan:{complete:false,started:"2026-12-30T00:00:00Z",roots:["/data"],walk_errors:0,index_complete:true,skipped:0,files:60,flagged:60,size_bytes:1000,checked:60,reused:0,unindexed_media:2,counts:{DECODE_REVIEW:60}},
+  rows:[{path:"/data/<test>.mp4",size_bytes:1000,status:"DECODE_REVIEW",kind:"video",detail:"decoder error",checked:"2026-12-30T00:00:00Z",indexed:"yes",links:[{kind:"scene",id:"123"}]}],
+  matching:60,page:1,page_size:50};
+let view=tree(["full","review","","",1,0,data,false,""]);
+assert.match(flatten(view),/Incomplete — live or interrupted/);
+assert.match(flatten(view),/\/data\/<test>\.mp4/);
+assert.match(flatten(view),/decoder error/);
+assert.equal(nodes(view,"Link")[0].props.to,"/scenes/123");
+const next=nodes(view,"button").find(b=>flatten(b)==="Next");
+assert.ok(!next.props.disabled);next.props.onClick();
+assert.deepEqual(updates.pop(),[4,2]);
+view=tree(["full","unindexed","","",1,0,{scan:{...data.scan,index_complete:false,unindexed_media:null},rows:[],matching:0,page:1,page_size:50},false,""]);
+assert.match(flatten(view),/unindexed findings are not yet available/);
+assert.match(flatten(tree(["full","review","","",1,0,null,false,"Operation failed"])),/Operation failed/);
+console.log("PASS: review route, navigation patches, operation, empty/partial/error states, indexed link, pagination");

@@ -594,18 +594,96 @@ def apply_tags(store,api,tag_passed=False):
     log(f"Applied integrity metadata updates: {changed:,} object operations")
     return {"tag_operations":changed}
 
+def review_results(directory, args):
+    """Read a bounded page of current checkpoints, even during a scan.
+
+    No Store instance (exclusive writer lock), no writes, no index requests.
+    One read transaction ensures summaries, rows and links use the same snapshot.
+    """
+    mode=args.get("mode","full")
+    selection=args.get("filter","review")
+    search=args.get("search","")
+    page=args.get("page",1)
+    if mode not in ("full","quick"):
+        raise ValueError("Invalid review mode")
+    if selection not in GOOD | FLAG | {"all","review","unindexed"}:
+        raise ValueError("Invalid review filter")
+    if not isinstance(search,str) or len(search)>256:
+        raise ValueError("Path search must be at most 256 characters")
+    if type(page) is not int or not 1<=page<=1000000:
+        raise ValueError("Invalid review page")
+    limit=50
+    path=Path(directory)/"integrity.sqlite3"
+    empty={"mode":mode,"scan":None,"rows":[],"matching":0,"page":1,"page_size":limit}
+    if not path.is_file():
+        return empty
+    db=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=5)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        run=db.execute("SELECT run,roots,started,completed,walk_errors,index_complete,skipped,checked,reused FROM runs WHERE mode=?",(mode,)).fetchone()
+        if not run:
+            return empty
+        run_id,roots,started,complete,errors,index_complete,skipped,checked,reused=run
+        base="r.mode=? AND r.seen=?"
+        params=[mode,run_id]
+        grouped=db.execute("SELECT r.status,COUNT(*),COALESCE(SUM(r.size),0) FROM records r WHERE "+base+" GROUP BY r.status",params).fetchall()
+        counts={status:count for status,count,_ in grouped}
+        linked="EXISTS(SELECT 1 FROM links l WHERE l.mode=r.mode AND l.run=r.seen AND l.path=r.path)"
+        unindexed="r.kind IN ('image','video') AND NOT "+linked
+        missing_links=None
+        if index_complete:
+            missing_links=db.execute("SELECT COUNT(*) FROM records r WHERE "+base+" AND "+unindexed,params).fetchone()[0]
+        scan={"started":started,"roots":json.loads(roots),"complete":bool(complete),
+              "walk_errors":errors,"index_complete":bool(index_complete),"skipped":skipped,
+              "checked":checked,"reused":reused,"files":sum(counts.values()),
+              "size_bytes":sum(size for _,_,size in grouped),
+              "flagged":sum(counts.get(status,0) for status in FLAG),
+              "unindexed_media":missing_links,"counts":counts}
+        where=base
+        if selection=="review":
+            where+=" AND r.status IN ("+",".join("?" for _ in FLAG)+")"
+            params.extend(sorted(FLAG))
+        elif selection=="unindexed":
+            where+=" AND "+(unindexed if index_complete else "0")
+        elif selection!="all":
+            where+=" AND r.status=?"
+            params.append(selection)
+        if search:
+            where+=" AND instr(lower(CAST(r.path AS TEXT)),lower(?))>0"
+            params.append(search)
+        matching=db.execute("SELECT COUNT(*) FROM records r WHERE "+where,params).fetchone()[0]
+        page=min(page,max(1,(matching+limit-1)//limit))
+        rows=[]
+        query=("SELECT r.path,r.size,r.kind,r.status,r.detail,r.checked,"+linked+
+               " FROM records r WHERE "+where+" ORDER BY r.path LIMIT ? OFFSET ?")
+        for raw,size,kind,status,detail,stamp,indexed in db.execute(query,[*params,limit,(page-1)*limit]):
+            links=[{"kind":k,"id":oid} for k,oid in db.execute(
+                "SELECT kind,object_id FROM links WHERE mode=? AND run=? AND path=? ORDER BY kind,object_id LIMIT 5",
+                (mode,run_id,raw))]
+            rows.append({"path":display_path(raw),"size_bytes":size,"kind":kind,
+                         "status":status,"detail":detail,"checked":stamp,
+                         "indexed":"yes" if indexed else "no" if index_complete else "unknown",
+                         "links":links})
+        return {"mode":mode,"scan":scan,"rows":rows,"matching":matching,"page":page,"page_size":limit}
+    finally:
+        db.close()
+
+
 def main(payload):
     args=payload.get("args") or {}
     action=args.get("action","full")
-    if action not in {"full","quick","retry","fresh","tags","export"}:
+    if action not in {"full","quick","retry","fresh","tags","export","review"}:
         raise ValueError("Unknown task action")
     conn=payload["server_connection"]
-    api=Stash(conn)
-    general,settings=api.config()
     config_dir=conn.get("Dir") or "/config"
     state_dir=os.path.join(config_dir,"media-integrity")
     if not os.path.isabs(state_dir):
         raise ValueError("Stash configuration directory must be absolute")
+    if action=="review":
+        return review_results(state_dir,args)
+    api=Stash(conn)
+    general,settings=api.config()
     store=Store(state_dir)
     try:
         if action=="export":

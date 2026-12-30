@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.1
+# Media Integrity Checker v0.1.2
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -28,6 +28,25 @@ In Settings → Plugins, configure **Scan roots** if the entire mounted director
 For a new installation, use Full integrity check. The database cross-check queries only indexed scenes and images matching the configured directory roots (v0.1.1 onward). The log separately reports matching indexed object counts and the physical file inventory. A large library may take days. One file is processed at a time, with two CPU decoding threads by default; GPU acceleration is not used. Cache identity uses file device, inode, length, mtime, ctime and validation rules version. This is not a hash baseline: use Fresh full integrity check for periodic disk revalidation even if timestamps are unchanged.
 
 Stop the task from Stash to interrupt it. Each finished file is committed to SQLite. Stash may kill the plugin abruptly, so a report may not be refreshed until Export latest reports or a resumed scan. The current in-progress file is not cached as completed. Do not run multiple copies at once; a lock protects the checkpoint.
+
+## Review results in Stash
+
+From v0.1.2, open **Integrity** in the top navigation, or **Media integrity results**
+under Settings → Tools. You can also open the local route `/plugin/media-integrity`.
+Select Full or Quick, view the latest checkpoint totals and status breakdown, and
+filter for flagged, all, unindexed or individual results. Search by path, page
+through results, and open linked Stash scenes or images. A row can display up
+to five indexed links; large multi-image archives may have more.
+
+Refresh manually while a scan is running. The view reads only committed SQLite
+checkpoints in a short read-only transaction; it does not acquire the scan's
+exclusive lock, queue another Stash job, read media bytes, modify tags or delete
+anything. The UI labels incomplete scans (running or interrupted) and avoids
+reporting unindexed media until the index cross-check is complete. This is a
+latest-run view per scan mode, not a historical archive of all scan runs.
+The existing CSV reports remain available. Upgrade the plugin after any current
+scan finishes and reload Stash's web page to pick up the new UI assets. Existing
+checkpoints do not need to be rebuilt.
 
 ## Reporting
 

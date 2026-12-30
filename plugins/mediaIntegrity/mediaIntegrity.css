@@ -1,0 +1,36 @@
+.mi-page{max-width:1600px;margin:0 auto;padding:1.2rem 1.5rem 2rem}
+.mi-page h2{margin:0 0 1.1rem}
+.mi-controls{display:flex;align-items:flex-end;gap:.75rem;flex-wrap:wrap;margin-bottom:1rem}
+.mi-controls label{display:flex;flex-direction:column;gap:.25rem;margin:0;font-size:.86rem}
+.mi-controls select{min-width:190px}
+.mi-search{display:flex;align-items:flex-end;gap:.4rem;flex:1;min-width:250px}
+.mi-search label{flex:1;min-width:130px}
+.mi-run{display:flex;flex-wrap:wrap;gap:.6rem 1.1rem;align-items:center;margin:.8rem 0;font-size:.88rem}
+.mi-root{flex-basis:100%;overflow-wrap:anywhere}
+.mi-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:.65rem}
+.mi-tile{border:1px solid rgba(150,160,170,.35);border-radius:.45rem;padding:.75rem 1rem;display:flex;flex-direction:column;gap:.25rem}
+.mi-tile small{font-size:.83rem;opacity:.85}
+.mi-tile strong{font-size:1.45rem;line-height:1.2;font-variant-numeric:tabular-nums}
+.mi-warn-tile{border-color:#d5a349}
+.mi-breakdown{display:flex;flex-wrap:wrap;gap:.4rem;margin:1rem 0}
+.mi-count{display:flex;align-items:center;gap:.5rem;background:transparent;border:1px solid rgba(150,160,170,.4);border-radius:.35rem;color:inherit;padding:.25rem .45rem;font-size:.8rem}
+.mi-count:hover,.mi-count.selected{border-color:#7398c8}
+.mi-status{display:inline-block;border-radius:.3rem;padding:.2rem .45rem;font-size:.78rem;line-height:1.4;font-weight:600}
+.mi-good{background:#264c3d;color:#c5f2d7}
+.mi-review{background:#644921;color:#ffe5ae}
+.mi-neutral{background:#40516a;color:#e0edff}
+.mi-pagination{display:flex;align-items:center;gap:.5rem;margin:.75rem 0;flex-wrap:wrap}
+.mi-pagination>span{margin-right:auto;font-size:.87rem}
+.mi-table-wrap{overflow-x:auto}
+.mi-table{font-size:.85rem}
+.mi-table th{white-space:nowrap}
+.mi-table td{vertical-align:top}
+.mi-path{min-width:230px;max-width:430px;overflow-wrap:anywhere}
+.mi-detail{min-width:180px;max-width:400px;overflow-wrap:anywhere}
+.mi-path small{opacity:.72}
+.mi-nowrap{white-space:nowrap}
+.mi-message{padding:1rem;border:1px solid rgba(150,160,170,.3);border-radius:.35rem}
+.mi-footnote{font-size:.83rem;opacity:.82;margin:1.2rem 0 0}
+.mi-nav span{font-size:.85rem}
+.mi-settings-link{padding:.65rem 0}
+@media(max-width:600px){.mi-page{padding:.8rem}.mi-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.mi-controls>label{flex:1;min-width:130px}.mi-controls select{min-width:0}.mi-search{flex-basis:100%}}

@@ -99,9 +99,9 @@ class Check(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown();self.server.server_close();self.thread.join();self.tmp.cleanup()
 
-    def run_plugin(self,action):
+    def run_plugin(self,action,**args):
         payload={"server_connection":{"Scheme":"http","Host":"127.0.0.1","Port":self.server.server_port,
-                   "Dir":str(self.config),"SessionCookie":{"Name":"session","Value":"test"}},"args":{"action":action}}
+                   "Dir":str(self.config),"SessionCookie":{"Name":"session","Value":"test"}},"args":{"action":action,**args}}
         p=subprocess.run([sys.executable,str(PLUGIN)],input=json.dumps(payload),capture_output=True,text=True,timeout=60)
         self.assertEqual(p.returncode,0,p.stderr)
         out=json.loads(p.stdout)
@@ -137,6 +137,16 @@ class Check(unittest.TestCase):
         self.assertEqual(output["results"]["MISSING"],1)
         self.assertEqual(output["results"]["ARCHIVE_CRC_OK"],1)
         self.assertEqual(output["unindexed_media"],1)
+        review,_=self.run_plugin("review",mode="full")
+        self.assertEqual(review["matching"],4)
+        self.assertTrue(review["scan"]["complete"])
+        self.assertEqual(review["scan"]["counts"]["DECODE_OK"],3)
+        self.assertTrue(any(r["links"]==[{"kind":"scene","id":"3"}] for r in review["rows"]))
+        unindexed,_=self.run_plugin("review",mode="full",filter="unindexed")
+        self.assertEqual(unindexed["matching"],1)
+        self.assertIn("unindexed.png",unindexed["rows"][0]["path"])
+        search,_=self.run_plugin("review",mode="full",filter="all",search="BROKEN")
+        self.assertEqual(search["matching"],2)
         self.assertIn("unindexed.png",self.csv("full-unindexed-media.csv")[0]["path"])
         self.assertEqual(len(self.tags),1) # no tags by default
         resumed,logs=self.run_plugin("full")
