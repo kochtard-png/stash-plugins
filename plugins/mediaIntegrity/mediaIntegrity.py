@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Stash external plugin entry point. No third-party Python packages required."""
+import collections
+import csv
+import ctypes
+import datetime as dt
+import fcntl
+import http.client
+import json
+import math
+import os
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+PLUGIN = "mediaIntegrity"
+VERSION = "1"  # Bump if the validation criteria or result semantics change.
+BLOCK = 4 * 1024 * 1024
+VIDEOS = set("mkv mp4 m4v mov avi wmv asf mpg mpeg m2v m2ts mts ts vob webm flv divx 3gp 3g2 ogv rm rmvb f4v mxf av1 h264 h265 hevc 264 265 nut dv".split())
+IMAGES = set("jpg jpeg jpe jfif png apng gif webp bmp dib tif tiff heic heif hif avif jxl jp2 j2k jpf jpx ico pcx tga ppm pgm pbm pnm pam dng cr2 cr3 nef arw raf orf rw2 sr2 pef raw psd xcf svg svgz exr hdr".split())
+AUDIO = set("mp3 m4a aac flac ogg opus wav wma aiff aif alac ac3 eac3 dts mka ape".split())
+ARCHIVES = {"zip", "cbz"}
+GOOD = {"DECODE_OK", "ARCHIVE_CRC_OK", "READ_OK_UNVERIFIED"}
+FLAG = {"ZERO_BYTES", "UNREADABLE", "PROBE_REVIEW", "DECODE_REVIEW", "UNSUPPORTED_MEDIA",
+        "DECODE_TIMEOUT", "CHANGED", "STAT_ERROR", "MISSING", "ARCHIVE_REVIEW"}
+# Only these exact tag names are managed by this plugin.
+TAG_NAMES = {
+    "passed": "Media Integrity: Passed",
+    "review": "Media Integrity: Review Required",
+    "corrupt": "Media Integrity: Suspected Corrupt",
+    "empty": "Media Integrity: Empty File",
+    "unreadable": "Media Integrity: Unreadable",
+    "missing": "Media Integrity: Missing File",
+}
+SEVERITY = {"passed": 0, "review": 1, "corrupt": 2, "empty": 3, "unreadable": 4, "missing": 5}
+STATUS_TAG = {
+    "DECODE_OK": "passed", "ARCHIVE_CRC_OK": "review",
+    "READ_OK_UNVERIFIED": "review", "PROBE_REVIEW": "corrupt",
+    "DECODE_REVIEW": "corrupt", "ARCHIVE_REVIEW": "corrupt",
+    "ZERO_BYTES": "empty", "UNREADABLE": "unreadable", "STAT_ERROR": "unreadable",
+    "MISSING": "missing", "UNSUPPORTED_MEDIA": "review", "DECODE_TIMEOUT": "review", "CHANGED": "review",
+}
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+def clean(value, limit=1500):
+    return " ".join(str(value).split()).encode("utf-8", "backslashreplace").decode("utf-8")[:limit]
+
+def log(message, level="i"):
+    print("\x01" + level + "\x02" + clean(message), file=sys.stderr, flush=True)
+
+def progress(value):
+    print("\x01p\x02" + str(round(max(0, min(1, value)), 5)), file=sys.stderr, flush=True)
+
+def display_path(path):
+    return os.fsdecode(path).encode("utf-8", "backslashreplace").decode("utf-8")
+
+def classify(path):
+    ext = os.path.splitext(os.fsdecode(path))[1].lower().lstrip(".")
+    for kind, extensions in (("video", VIDEOS), ("image", IMAGES), ("audio", AUDIO), ("archive", ARCHIVES)):
+        if ext in extensions:
+            return kind
+    return "other"
+
+def signature(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+def inside(path, root):
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+def normalize_roots(values, state_dir):
+    roots = []
+    for value in values:
+        if not isinstance(value, str) or not os.path.isabs(value):
+            raise ValueError("Scan roots must be absolute container-local paths")
+        path = os.path.normpath(value)
+        if not os.path.isdir(path):
+            raise ValueError("Scan root missing or inaccessible: " + display_path(path))
+        real = os.path.realpath(path)
+        if real == "/" or inside(os.path.realpath(state_dir), real) or inside(real, os.path.realpath(state_dir)):
+            raise ValueError("A scan root cannot include the configuration/state directory or filesystem root")
+        if not any(inside(path, r) for r in roots):
+            roots = [r for r in roots if not inside(r, path)]
+            roots.append(path)
+    if not roots:
+        raise ValueError("No scan roots configured. Set Scan roots in the plugin settings.")
+    return sorted(roots)
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+class Stash:
+    def __init__(self, connection):
+        scheme = connection.get("Scheme", "http")
+        host = connection.get("Host") or "127.0.0.1"
+        port = int(connection.get("Port", 9999))
+        if scheme not in ("http","https") or not (1 <= port <= 65535) or any(c in host for c in "/@?#"):
+            raise ValueError("Invalid Stash callback connection")
+        if ":" in host and not host.startswith("["):
+            host = "[" + host + "]"
+        self.url = f"{scheme}://{host}:{port}/graphql"
+        self.headers = {"Content-Type":"application/json", "Accept":"application/json"}
+        cookie = connection.get("SessionCookie") or {}
+        if cookie.get("Name") and cookie.get("Value"):
+            self.headers["Cookie"] = cookie["Name"]+"="+cookie["Value"]
+        # Do not send session credentials through proxy environment variables or redirects.
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def gql(self, query, variables=None):
+        payload = json.dumps({"query":query, "variables":variables or {}}).encode()
+        req = urllib.request.Request(self.url, data=payload, headers=self.headers)
+        try:
+            with self.opener.open(req, timeout=120) as response:
+                result = json.load(response)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            raise RuntimeError("Stash API connection failed: " + type(e).__name__) from None
+        if result.get("errors"):
+            # Never log a full response or session credentials.
+            raise RuntimeError("Stash GraphQL error: " + clean(result["errors"][0].get("message","unknown")))
+        if not isinstance(result.get("data"), dict):
+            raise RuntimeError("Stash API returned no data")
+        return result["data"]
+
+    def config(self):
+        data = self.gql("query { configuration { general { stashes { path } ffmpegPath ffprobePath } plugins(include:[\"mediaIntegrity\"]) } }")
+        config = data["configuration"]
+        return config["general"], (config.get("plugins") or {}).get(PLUGIN, {}) or {}
+
+    def objects(self, kind):
+        if kind == "scene":
+            query = """query($filter:FindFilterType!){findScenes(filter:$filter){count scenes{id files{path zip_file{path}} tags{id name}}}}"""
+            key, items = "findScenes", "scenes"
+        else:
+            query = """query($filter:FindFilterType!){findImages(filter:$filter){count images{id visual_files{... on ImageFile{path zip_file{path}} ... on VideoFile{path zip_file{path}}} tags{id name}}}}"""
+            key, items = "findImages", "images"
+        page = 1
+        while True:
+            data = self.gql(query, {"filter":{"page":page,"per_page":500,"sort":"id","direction":"ASC"}})[key]
+            batch = data[items]
+            for obj in batch:
+                yield obj
+            if not batch or page*500 >= data["count"]:
+                break
+            page += 1
+
+    def find_tag(self, name, create=True):
+        data = self.gql("""query($name:String!){findTags(tag_filter:{name:{value:$name,modifier:EQUALS}},filter:{per_page:100}){tags{id name}}}""", {"name":name})
+        exact = [str(t["id"]) for t in data["findTags"]["tags"] if t["name"] == name]
+        if len(exact) > 1:
+            raise RuntimeError("Duplicate exact plugin tag: "+name)
+        if exact:
+            return exact[0]
+        if not create:
+            return None
+        result = self.gql("""mutation($input:TagCreateInput!){tagCreate(input:$input){id name}}""",
+                          {"input":{"name":name,"ignore_auto_tag":True,"description":"Managed by Media Integrity Checker; review results before taking action."}})
+        return str(result["tagCreate"]["id"])
+
+    def bulk_tags(self, kind, ids, tag_ids, mode):
+        if not ids or not tag_ids:
+            return
+        if kind == "scene":
+            query = "mutation($input:BulkSceneUpdateInput!){bulkSceneUpdate(input:$input){id}}"
+        else:
+            query = "mutation($input:BulkImageUpdateInput!){bulkImageUpdate(input:$input){id}}"
+        self.gql(query, {"input":{"ids":ids,"tag_ids":{"ids":tag_ids,"mode":mode}}})
+
+def binary(setting, fallback):
+    candidate = (shutil.which(setting) if setting and not os.path.isabs(setting) else setting) or shutil.which(fallback)
+    if not candidate or not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+        raise ValueError("Missing executable: " + fallback)
+    return candidate
+
+# Stash raw tasks may be stopped via SIGKILL; ensure the decoder receives a
+# parent-death signal on Linux. A scan is single-threaded, so preexec_fn is safe here.
+LIBC = ctypes.CDLL(None) if sys.platform.startswith("linux") else None
+def child_guard():
+    parent = os.getppid()
+    LIBC.prctl(1, signal.SIGKILL, 0, 0, 0)
+    if os.getppid() != parent or parent == 1:
+        os._exit(125)
+
+def command(args, timeout=None):
+    return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=timeout, check=False, preexec_fn=child_guard if LIBC else None)
+
+def errtext(result):
+    return clean(result.stderr.decode("utf-8","replace")) or f"Exit code {result.returncode}"
+
+def unsupported(detail):
+    return any(x in detail.lower() for x in ("decoder not found","no decoder","unsupported codec",
+        "not yet implemented","not currently supported","unknown decoder","not supported",
+        "function not implemented","unsupported format","decoder (codec"))
+
+def media_check(path, kind, ffprobe, ffmpeg, threads, timeout):
+    # Keep probing and decoding local. No URL inputs or network protocols.
+    try:
+        probe = command([ffprobe,"-v","error","-protocol_whitelist","file,pipe",
+            "-show_entries","stream=index,codec_type,codec_name:stream_disposition=attached_pic:format=duration",
+            "-of","json",path], 120)
+    except subprocess.TimeoutExpired:
+        return "PROBE_REVIEW","FFprobe timed out"
+    if probe.returncode or probe.stderr.strip():
+        detail = errtext(probe)
+        specialised = kind == "image" and os.path.splitext(path)[1].lower().lstrip(".") in {
+            "heic","heif","hif","avif","jxl","dng","cr2","cr3","nef","arw","raf","orf","rw2","sr2","pef","raw","psd","xcf","svg","svgz"}
+        return ("UNSUPPORTED_MEDIA" if unsupported(detail) or specialised else "PROBE_REVIEW"), detail
+    try:
+        info = json.loads(probe.stdout)
+        streams = info["streams"]
+    except (ValueError, KeyError, TypeError):
+        return "PROBE_REVIEW","Invalid FFprobe response"
+    expected = "audio" if kind == "audio" else "video"
+    if not any(s.get("codec_type")==expected and not s.get("disposition",{}).get("attached_pic",0) for s in streams):
+        return "PROBE_REVIEW","Expected media stream not found"
+    if any(s.get("codec_type") in ("video","audio") and s.get("codec_name") in (None,"unknown") for s in streams):
+        return "UNSUPPORTED_MEDIA","Unknown video/audio codec"
+    try:
+        result = command([ffmpeg,"-nostdin","-hide_banner","-loglevel","error","-xerror",
+            "-err_detect","explode","-protocol_whitelist","file,pipe","-threads",str(threads),
+            "-i",path,"-map","0:v?","-map","0:a?","-sn","-dn","-filter_threads","1",
+            "-filter_complex_threads","1","-max_error_rate","0","-nostats",
+            "-progress","pipe:1","-f","null","-"], timeout or None)
+    except subprocess.TimeoutExpired:
+        return "DECODE_TIMEOUT","Decode exceeded configured time limit"
+    if result.returncode or result.stderr.strip():
+        detail = errtext(result)
+        return ("UNSUPPORTED_MEDIA" if unsupported(detail) else "DECODE_REVIEW"), detail
+    lines = result.stdout.decode("utf-8","replace").splitlines()
+    def max_metric(key):
+        return max((int(v) for line in lines if line.startswith(key+"=")
+                    for v in [line.split("=",1)[1].strip()] if v.lstrip("-").isdigit()), default=0)
+    if expected == "video" and max_metric("frame") <= 0:
+        return "DECODE_REVIEW","No decoded video/image frames"
+    if expected == "audio" and max_metric("out_time_us") <= 0:
+        return "DECODE_REVIEW","No decoded audio duration"
+    try:
+        duration = float(info.get("format",{}).get("duration",0))
+        decoded = max_metric("out_time_us")/1e6
+        if kind in ("video","audio") and math.isfinite(duration) and duration > 0 and decoded > 0 and duration-decoded > max(5, duration*0.02):
+            return "DECODE_REVIEW",f"Decoded timestamp {decoded:.1f}s is shorter than reported duration {duration:.1f}s; verify timing/truncation"
+    except (TypeError,ValueError):
+        pass
+    return "DECODE_OK","All bytes read; FFmpeg decoded available video/audio/image streams"
+
+def inspect(path, st, kind, mode, ffprobe, ffmpeg, threads, timeout):
+    if st.st_size == 0:
+        return "ZERO_BYTES","Empty regular file"
+    total = 0
+    try:
+        flags = os.O_RDONLY | getattr(os,"O_NOFOLLOW",0) | getattr(os,"O_NONBLOCK",0)
+        with os.fdopen(os.open(path,flags),"rb") as f:
+            actual = os.fstat(f.fileno())
+            if not stat.S_ISREG(actual.st_mode) or signature(actual)!=signature(st):
+                return "CHANGED","File changed before opening"
+            while True:
+                data = f.read(BLOCK)
+                if not data:
+                    break
+                total += len(data)
+        if total != st.st_size:
+            return "CHANGED","Read length differs from initial size"
+    except OSError as exc:
+        return "UNREADABLE",clean(exc)
+    if mode=="quick" or kind=="other":
+        return "READ_OK_UNVERIFIED","All bytes read; content not decoded"
+    if kind=="archive":
+        # Validate ZIP data CRC without extraction. Limit decompression size.
+        try:
+            with zipfile.ZipFile(path) as archive:
+                entries = archive.infolist()
+                if len(entries)>100000 or sum(e.file_size for e in entries)>10*1024**3:
+                    return "UNSUPPORTED_MEDIA","Archive exceeds CRC validation safety limit"
+                if any(e.flag_bits & 1 for e in entries):
+                    return "UNSUPPORTED_MEDIA","Encrypted archive"
+                bad = archive.testzip()
+                return ("ARCHIVE_REVIEW","Bad CRC: "+clean(bad)) if bad else ("ARCHIVE_CRC_OK","Archive CRC verified; individual image content not decoded")
+        except (NotImplementedError,RuntimeError) as exc:
+            return "UNSUPPORTED_MEDIA",clean(exc)
+        except Exception as exc:
+            return "ARCHIVE_REVIEW",clean(exc)
+    try:
+        return media_check(path,kind,ffprobe,ffmpeg,threads,timeout)
+    except OSError as exc:
+        raise RuntimeError("Failed to launch media decoder: "+clean(exc)) from None
+
+class Store:
+    def __init__(self, directory):
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        self.directory = directory
+        self.lock = open(os.path.join(directory,"scan.lock"),"a")
+        try:
+            fcntl.flock(self.lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another integrity task is running") from None
+        self.db = sqlite3.connect(os.path.join(directory,"integrity.sqlite3"))
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS records(
+            mode TEXT,path BLOB,stamp TEXT,size INTEGER,kind TEXT,status TEXT,detail TEXT,checked TEXT,seen TEXT,
+            PRIMARY KEY(mode,path));
+        CREATE INDEX IF NOT EXISTS records_seen ON records(mode,seen);
+        CREATE TABLE IF NOT EXISTS runs(
+            mode TEXT PRIMARY KEY,run TEXT,roots TEXT,started TEXT,completed INTEGER,walk_errors INTEGER,index_complete INTEGER,
+            skipped INTEGER,checked INTEGER,reused INTEGER);
+        CREATE TABLE IF NOT EXISTS inventory(path BLOB PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS links(mode TEXT,run TEXT,path BLOB,kind TEXT,object_id TEXT,PRIMARY KEY(mode,run,path,kind,object_id));
+        CREATE TABLE IF NOT EXISTS walk_errors(path TEXT,error TEXT);
+        """)
+        self.db.commit()
+
+    def close(self):
+        self.db.close(); self.lock.close()
+
+    def run_id(self,mode):
+        row = self.db.execute("SELECT run FROM runs WHERE mode=?",(mode,)).fetchone()
+        return row[0] if row else None
+
+    def put(self,mode,path,st,status,detail,run):
+        stamp = json.dumps([VERSION,*signature(st)]) if st else ""
+        self.db.execute("INSERT OR REPLACE INTO records VALUES(?,?,?,?,?,?,?,?,?)",
+            (mode,path,stamp,st.st_size if st else 0,classify(path),status,clean(detail),now(),run))
+        self.db.commit()
+
+    def mark_reused(self,mode,path,run):
+        self.db.execute("UPDATE records SET seen=? WHERE mode=? AND path=?",(run,mode,path))
+        self.db.commit()
+
+    def errors(self,path,error):
+        self.db.execute("INSERT INTO walk_errors VALUES(?,?)",(display_path(path),clean(error)))
+
+    def export(self,mode):
+        state = self.db.execute("SELECT * FROM runs WHERE mode=?",(mode,)).fetchone()
+        if not state:
+            return None
+        _,run,roots,started,complete,errors,index_complete,skipped,checked,reused = state
+        # seen=run selects only current scan records; an interrupted scan is explicitly partial.
+        prefix = os.path.join(self.directory,mode)
+        header = ["path","size_bytes","kind","status","detail","checked_utc","indexed_in_stash"]
+        counts = collections.Counter()
+        unindexed = 0
+        total = 0
+        with open(prefix+"-all-files.csv.tmp","w",encoding="utf-8",newline="") as allf, open(prefix+"-needs-review.csv.tmp","w",encoding="utf-8",newline="") as badf, open(prefix+"-unindexed-media.csv.tmp","w",encoding="utf-8",newline="") as unindexedf:
+            a,b,u = csv.writer(allf),csv.writer(badf),csv.writer(unindexedf)
+            a.writerow(header); b.writerow(header); u.writerow(header)
+            query = """SELECT r.path,r.size,r.kind,r.status,r.detail,r.checked,
+                       EXISTS(SELECT 1 FROM links l WHERE l.mode=r.mode AND l.run=r.seen AND l.path=r.path)
+                       FROM records r WHERE r.mode=? AND r.seen=? ORDER BY r.path"""
+            for path,size,kind,status,detail,checked_utc,indexed in self.db.execute(query,(mode,run)):
+                index_label = "yes" if indexed else "no" if index_complete else "unknown"
+                row = [display_path(path),size,kind,status,detail,checked_utc,index_label]
+                a.writerow(row)
+                if status in FLAG: b.writerow(row)
+                if index_label=="no" and kind in ("image","video"):
+                    u.writerow(row); unindexed+=1
+                counts[status]+=1;total+=size or 0
+        lines = ["MEDIA INTEGRITY CHECKER",f"Started: {started}",f"Exported: {now()}",
+            f"Mode: {mode}",f"Scan complete: {'yes' if complete else 'no'}",f"Filesystem walk errors: {errors}",
+            f"Stash index cross-check complete: {'yes' if index_complete else 'no'}",f"Roots: {roots}",
+            f"Files recorded: {sum(counts.values()):,}",f"Recorded size: {total/1e9:.3f} GB",
+            f"Symlinks / nonregular skipped: {skipped}",f"Newly checked: {checked}; reused: {reused}",
+            f"Files needing review: {sum(counts[s] for s in FLAG):,}",f"Video/image files not linked to an indexed scene or image: {unindexed:,}","",
+            *[f"{k}: {v:,}" for k,v in sorted(counts.items())],"",
+            "Decoder errors are candidates for review, not conclusive proof of damage.",
+            "Unsupported or unrecognised content may be only byte-read. ZIP CRC does not validate member images.",
+            "Subtitles, metadata, RAW and multipart images are not fully content-validated.",
+            "No checksum baseline: silent changes can remain undetected.",
+            "An interrupted run includes only files checked/reused so far; resume to finish."]
+        with open(prefix+"-summary.txt.tmp","w",encoding="utf-8") as f:
+            f.write("\n".join(lines)+"\n")
+        for suffix in ("-all-files.csv","-needs-review.csv","-unindexed-media.csv","-summary.txt"):
+            os.replace(prefix+suffix+".tmp",prefix+suffix)
+        log(f"{mode}: {sum(counts.values()):,} recorded; {sum(counts[s] for s in FLAG):,} need review; reports {prefix}-*")
+        return {"mode":mode,"complete":bool(complete),"files":sum(counts.values()),
+                "flagged":sum(counts[s] for s in FLAG),"unindexed_media":unindexed,"index_complete":bool(index_complete),"reports":self.directory,"results":dict(counts)}
+
+def paths_of(obj,kind):
+    files = obj.get("files" if kind=="scene" else "visual_files") or []
+    return list(dict.fromkeys(os.path.normpath((f.get("zip_file") or {}).get("path") or f["path"])
+                             for f in files if f.get("path")))
+
+def inventory(store, roots, api, mode, run):
+    db = store.db
+    db.executescript("DELETE FROM inventory; DELETE FROM walk_errors;")
+    db.execute("DELETE FROM links WHERE mode=?",(mode,));db.commit()
+    skipped=0; files=0
+    def error(e):
+        store.errors(e.filename or "",e)
+    for root in roots:
+        log("Enumerating "+root)
+        for directory,dirs,names in os.walk(root,followlinks=False,onerror=error):
+            for name in list(dirs):
+                if os.path.islink(os.path.join(directory,name)):
+                    dirs.remove(name);skipped+=1
+            for name in names:
+                path=os.path.join(directory,name)
+                try:
+                    s=os.lstat(path)
+                    if not stat.S_ISREG(s.st_mode):
+                        skipped+=1;continue
+                except OSError:
+                    pass # scan records the stat error
+                db.execute("INSERT OR IGNORE INTO inventory VALUES(?)",(os.fsencode(path),))
+                files+=1
+                if files%5000==0:
+                    db.commit();log(f"Enumerated {files:,} files")
+            db.commit()
+    # Database entries can refer to nonexistent files that a directory walk misses.
+    # Index the entire object catalog in pages, keeping only paths within selected roots.
+    index_complete=True
+    try:
+        for kind in ("scene","image"):
+            n=0
+            for obj in api.objects(kind):
+                for path in paths_of(obj,kind):
+                    if not any(inside(path,root) for root in roots):
+                        continue
+                    # Reject paths reached through symlinks beneath configured roots.
+                    if not any(inside(path,root) and os.path.realpath(path)==os.path.join(os.path.realpath(root),os.path.relpath(path,root)) for root in roots):
+                        continue
+                    raw=os.fsencode(path)
+                    db.execute("INSERT OR IGNORE INTO links VALUES(?,?,?,?,?)",(mode,run,raw,kind,str(obj["id"])))
+                    # Indexed symlinks intentionally excluded by physical scan.
+                    # Missing files get a row; archived image paths resolve to the ZIP file.
+                    if not os.path.islink(path):
+                        db.execute("INSERT OR IGNORE INTO inventory VALUES(?)",(raw,))
+                n+=1
+                if n%1000==0:
+                    db.commit();log(f"Cross-checked {n:,} Stash {kind} entries")
+            db.commit()
+    except RuntimeError as exc:
+        index_complete=False
+        log("Index cross-check incomplete; filesystem scan will continue: "+str(exc),"w")
+    errors=db.execute("SELECT COUNT(*) FROM walk_errors").fetchone()[0]
+    db.commit()
+    return skipped,errors,index_complete
+
+def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout):
+    mode = "quick" if action=="quick" else "full"
+    db=store.db
+    run=str(time.time_ns())
+    # Mark incomplete before doing any work; users may stop a raw task at any instant.
+    db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?,0,0,0,0,0,0)",
+               (mode,run,json.dumps(roots),now()))
+    db.commit()
+    progress(0)
+    try:
+        skipped,errors,index_complete=inventory(store,roots,api,mode,run)
+        db.execute("UPDATE runs SET walk_errors=?,index_complete=?,skipped=? WHERE mode=?",
+                   (errors,int(index_complete),skipped,mode));db.commit()
+        with open(os.path.join(store.directory,mode+"-walk-errors.csv.tmp"),"w",encoding="utf-8",newline="") as f:
+            writer=csv.writer(f);writer.writerow(["path","error"]);writer.writerows(db.execute("SELECT path,error FROM walk_errors"))
+        os.replace(os.path.join(store.directory,mode+"-walk-errors.csv.tmp"),os.path.join(store.directory,mode+"-walk-errors.csv"))
+        total=db.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+        log(f"Inventory ready: {total:,} files; {errors} walk errors")
+        checked=reused=flagged=0
+        last=0
+        for i,(raw,) in enumerate(db.execute("SELECT path FROM inventory ORDER BY path"),1):
+            path=os.fsdecode(raw)
+            st=None
+            try:
+                st=os.lstat(path)
+                if not stat.S_ISREG(st.st_mode):
+                    # A file may have become a symlink since inventory. Do not follow.
+                    status,detail="CHANGED","Not a regular file at check time"
+                    st=None
+                else:
+                    status=detail=None
+            except FileNotFoundError:
+                status,detail="MISSING","Indexed or inventoried path now missing"
+            except OSError as exc:
+                status,detail="STAT_ERROR",clean(exc)
+            if st:
+                stamp=json.dumps([VERSION,*signature(st)])
+                old=db.execute("SELECT stamp,status FROM records WHERE mode=? AND path=?",(mode,raw)).fetchone()
+                reuse=old and old[0]==stamp and action!="fresh" and old[1] not in ("CHANGED","MISSING","STAT_ERROR") and (action!="retry" or old[1] in GOOD)
+                if reuse:
+                    store.mark_reused(mode,raw,run);reused+=1;status=old[1]
+                else:
+                    if st.st_size>=500*1024**2:
+                        log(f"Checking {display_path(raw)} ({st.st_size/1e9:.2f} GB)")
+                    status,detail=inspect(path,st,classify(raw),mode,ffprobe,ffmpeg,threads,timeout)
+                    try:
+                        if signature(os.lstat(path))!=signature(st):
+                            status,detail="CHANGED","File changed during validation"
+                    except OSError:
+                        status,detail="CHANGED","File disappeared during validation"
+                    store.put(mode,raw,st,status,detail,run);checked+=1
+            else:
+                store.put(mode,raw,None,status,detail,run);checked+=1
+            if status in FLAG:
+                flagged+=1
+                if not st or not reuse:
+                    log(f"{status}: {display_path(raw)} - {detail}","w")
+            db.execute("UPDATE runs SET checked=?,reused=? WHERE mode=?",(checked,reused,mode));db.commit()
+            t=time.monotonic()
+            if t-last>=3 or i==total:
+                progress(0.05+0.94*i/max(1,total))
+                log(f"{i:,}/{total:,} | checked {checked:,} | resumed {reused:,} | review {flagged:,}")
+                last=t
+        # If a mount disappeared mid-run, do not present the scan as complete.
+        roots_present=all(os.path.isdir(root) for root in roots)
+        db.execute("UPDATE runs SET completed=? WHERE mode=?",(int(errors==0 and roots_present),mode));db.commit()
+    finally:
+        result=store.export(mode)
+    return result
+
+def fresh_status(store,path,run):
+    row=store.db.execute("SELECT status,stamp FROM records WHERE mode='full' AND path=? AND seen=?",
+                         (os.fsencode(path),run)).fetchone()
+    if not row:
+        return None
+    status,stamp=row
+    try:
+        current=os.lstat(path)
+        if not stat.S_ISREG(current.st_mode) or json.dumps([VERSION,*signature(current)])!=stamp:
+            return None
+    except FileNotFoundError:
+        return "MISSING" if status=="MISSING" else None
+    except OSError:
+        return None
+    return status
+
+def apply_tags(store,api,tag_passed=False):
+    row=store.db.execute("SELECT run,completed,index_complete,roots FROM runs WHERE mode='full'").fetchone()
+    if not row or not row[1] or not row[2]:
+        raise RuntimeError("Tagging requires a complete full scan with a successful Stash index cross-check")
+    run=row[0]
+    if not all(os.path.isdir(root) for root in json.loads(row[3])):
+        raise RuntimeError("A previously scanned root is no longer available; rescan before tagging")
+    # Read fresh object metadata (not a stale tag list from the scan), then use
+    # additive/removal mutations to avoid replacing unrelated user tags.
+    groups=collections.defaultdict(list)
+    known={}
+    changed=0
+    def flush():
+        nonlocal changed
+        for (kind,op,tags),ids in list(groups.items()):
+            api.bulk_tags(kind,ids,list(tags),op);changed+=len(ids)
+        groups.clear()
+    for kind in ("scene","image"):
+        n=0
+        for obj in api.objects(kind):
+            paths=paths_of(obj,kind)
+            statuses=[fresh_status(store,p,run) for p in paths]
+            if not statuses or any(s is None for s in statuses):
+                continue # partial object coverage or changed since scan: do not alter tags
+            # Byte-readable files or CRC-only gallery archives do not provide
+            # definitive per-object image results. Do not flood Stash with tags
+            # for otherwise good galleries, or clear existing review tags.
+            issues=[STATUS_TAG[s] for s in statuses if s in FLAG]
+            if not issues and any(s!="DECODE_OK" for s in statuses):
+                continue
+            worst=max(issues,key=lambda t:SEVERITY[t]) if issues else "passed"
+            target=TAG_NAMES[worst] if worst!="passed" or tag_passed else None
+            existing={t["name"]:str(t["id"]) for t in obj.get("tags",[]) if t["name"] in TAG_NAMES.values()}
+            oid=str(obj["id"])
+            if target and target not in existing:
+                if target not in known:
+                    known[target]=api.find_tag(target)
+                groups[(kind,"ADD",(known[target],))].append(oid)
+            remove=tuple(sorted(id_ for name,id_ in existing.items() if name!=target))
+            if remove:
+                groups[(kind,"REMOVE",remove)].append(oid)
+            n+=1
+            if n%500==0:
+                flush()
+        flush()
+    log(f"Applied integrity metadata updates: {changed:,} object operations")
+    return {"tag_operations":changed}
+
+def main(payload):
+    args=payload.get("args") or {}
+    action=args.get("action","full")
+    if action not in {"full","quick","retry","fresh","tags","export"}:
+        raise ValueError("Unknown task action")
+    conn=payload["server_connection"]
+    api=Stash(conn)
+    general,settings=api.config()
+    config_dir=conn.get("Dir") or "/config"
+    state_dir=os.path.join(config_dir,"media-integrity")
+    if not os.path.isabs(state_dir):
+        raise ValueError("Stash configuration directory must be absolute")
+    store=Store(state_dir)
+    try:
+        if action=="export":
+            return {"reports":[store.export(m) for m in ("full","quick")]}
+        if action=="tags":
+            return apply_tags(store,api,bool(settings.get("tagPassed",False)))
+        configured=(settings.get("roots") or "").strip()
+        roots=normalize_roots([p.strip() for p in configured.replace("\n",";").split(";") if p.strip()]
+             if configured else [x["path"] for x in general.get("stashes",[])], state_dir)
+        threads=max(1,min(16,int(settings.get("threads") or 2)))
+        timeout=float(settings.get("timeoutHours") or 0)*3600
+        if not math.isfinite(timeout) or timeout<0:
+            raise ValueError("Invalid decoder timeout")
+        ffprobe=ffmpeg=None
+        if action!="quick":
+            ffprobe=binary(general.get("ffprobePath"),"ffprobe")
+            ffmpeg=binary(general.get("ffmpegPath"),"ffmpeg")
+        result=scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout)
+        if action!="quick" and settings.get("tagAfterScan") and result and result["complete"] and result["index_complete"]:
+            result.update(apply_tags(store,api,bool(settings.get("tagPassed",False))))
+        progress(1)
+        return result
+    finally:
+        store.close()
+
+if __name__=="__main__":
+    os.umask(0o077)
+    def interrupted(sig, frame):
+        raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM,interrupted)
+    try:
+        output=main(json.load(sys.stdin))
+        print(json.dumps({"output":output},ensure_ascii=True),flush=True)
+    except KeyboardInterrupt:
+        print(json.dumps({"error":"Scan stopped; completed files remain checkpointed"}),flush=True)
+    except Exception as exc:
+        message=clean(exc)
+        log(message,"e")
+        print(json.dumps({"error":message}),flush=True)

@@ -1,24 +1,33 @@
-# Template for creating Stash plugins source index
+# Stash Plugins
 
-This template allows you to create a new repository with a few clicks with preconfigured GitHub action to publish your plugins source index. 
-_This assumes you already know how to create plugins for Stash. If you don't, first read [this](https://docs.stashapp.cc/in-app-manual/plugins/#creating-plugins)._
+A collection of Stash plugins for media library maintenance.
 
-## How to use it?
+## Install
 
-1. Click **Use this template** > **Create a new repository**. 
-1. Choose a repository name and click **Create repository**.
-1. Open **Settings** and head to **Pages**.
-1. Under Build and deployment select the Source as GitHub Actions.
+Add this source in **Stash → Settings → Plugins → Available Plugins → Add Source**:
 
-Now add your plugins to [plugins](/plugins) directory and they will be automatically published to the source index.
+```text
+https://kochtard-png.github.io/stash-plugins/main/index.yml
+```
 
-Source index URL: [`https://<your-username>.github.io/<repository-name>/main/index.yml`](https://<your-username>.github.io/<repository-name>/main/index.yml)
+Choose a local path such as `kochtard-plugins`, refresh, and install the plugin you want.
 
-## Share your plugins
+| Plugin | Description |
+| --- | --- |
+| [Media Integrity Checker](plugins/mediaIntegrity/README.md) | Read-only, resumable disk readability and media decode checks for video, image, and other files. Optional in-app review tags. |
 
-- [Create a new topic](https://discourse.stashapp.cc/t/-/33) for your plugin on the community forum.
-- [Add your source index to the list](https://discourse.stashapp.cc/t/-/122) on the Stash community forum.
+The repository is built from the official Stash plugins repository template. GitHub Actions packages plugins and generates the source index. Reports and media remain on the user's server.
 
-## License
+## Tests
 
-The default license is set to [AGPL-3.0](/LICENCE). Before publishing any plugins you can change it.
+With Python 3 and FFmpeg/FFprobe installed:
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+The tests use generated files and a mocked local Stash API.
+
+## Licence
+
+AGPL-3.0 (see [LICENCE](LICENCE)).

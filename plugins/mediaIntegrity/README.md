@@ -1,0 +1,68 @@
+# Media Integrity Checker v0.1.0
+
+A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
+
+## Install
+
+In Stash, navigate to Settings → Plugins → Available Plugins → Add Source.
+
+- Name: Stash Plugins
+- Source URL: https://kochtard-png.github.io/stash-plugins/main/index.yml
+- Local path: kochtard-plugins
+
+Refresh available plugins and install **Media Integrity Checker**. If necessary, reload plugins.
+
+In Settings → Plugins, configure **Scan roots** if the entire mounted directories should be checked rather than only configured Stash library paths. For two Docker mounts `/data` and `/pics`, enter `/data;/pics`. Leave decoder threads at 2 initially. Tasks are listed on Settings → Tasks under plugin tasks.
+
+## Tasks
+
+| Task | Behaviour |
+| --- | --- |
+| Full integrity check (resume / new files) | Read every byte, then decode supported media to a null output; reuse unchanged previous results. |
+| Quick readability check (resume / new files) | Test disk readability without decoding, separate history and reports. |
+| Retry flagged files | Retry previous full-scan flags and inspect new/changed files. |
+| Fresh full integrity check | Force all files to be re-read and decoded, even if unchanged. |
+| Apply integrity review tags | Explicitly apply tags from a complete full scan to current indexed scenes and images. |
+| Export latest reports | Recreate reports from checkpointed full and quick results, including partial runs. |
+
+For a new installation, use Full integrity check. A large library may take days. One file is processed at a time, with two CPU decoding threads by default; GPU acceleration is not used. Cache identity uses file device, inode, length, mtime, ctime and validation rules version. This is not a hash baseline: use Fresh full integrity check for periodic disk revalidation even if timestamps are unchanged.
+
+Stop the task from Stash to interrupt it. Each finished file is committed to SQLite. Stash may kill the plugin abruptly, so a report may not be refreshed until Export latest reports or a resumed scan. The current in-progress file is not cached as completed. Do not run multiple copies at once; a lock protects the checkpoint.
+
+## Reporting
+
+Reports and the private SQLite checkpoint are stored under `<Stash config directory>/media-integrity/`, outside the plugin package so plugin updates do not delete them. In a typical container with `/config` mounted, this is `/config/media-integrity/`.
+
+- `full-summary.txt`, `quick-summary.txt`
+- `full-all-files.csv`, `quick-all-files.csv`
+- `full-needs-review.csv`, `quick-needs-review.csv`
+- `full-unindexed-media.csv`, `quick-unindexed-media.csv`
+- `full-walk-errors.csv`, `quick-walk-errors.csv` (written after enumeration)
+- `integrity.sqlite3` (do not delete if you want to resume)
+
+Reports identify indexed scene/image files, missing indexed files, unsupported formats, zero-byte files, and filesystem or decode errors. A video/image not linked to a scene/image is not necessarily corrupt; it may be deliberately excluded from the Stash index. ZIP/CBZ galleries get CRC checks without extraction (individual gallery images are not fully decoded). Other file types are byte-read only. Symlinks and special files are skipped.
+
+## Tags (opt-in)
+
+By default, validation only writes local reports and does **not** modify the catalog. Use Apply integrity review tags to apply findings after inspecting the reports. Enable Apply review tags after full scan if desired. Passed tags are separately opt-in.
+
+The plugin uses only the following exact tag names:
+
+- Media Integrity: Suspected Corrupt
+- Media Integrity: Unreadable
+- Media Integrity: Missing File
+- Media Integrity: Empty File
+- Media Integrity: Review Required
+- Media Integrity: Passed (optional)
+
+For objects with several files, the worst current verified result wins. Objects whose files are outside the scan, changed after scanning, or have only CRC/byte-readable results are left unchanged unless a real review flag applies. Only the plugin's reserved tags are added or removed, via Stash's bulk additive/removal API; unrelated tags are preserved. If a previously flagged file is repaired and fully passes, stale integrity tags are removed. No files, scenes, images, or user tags are destroyed.
+
+## Limitations and privacy
+
+Strict FFmpeg errors or inconsistent durations prompt manual review and are not proof of corruption. Special image formats may not be supported by the installed decoder. Subtitles, attachments, image metadata, multipage/RAW content and all gallery members are not fully validated. No decoder can guarantee detection of all silent corruption without a trusted checksum baseline. A quick scan can miss damage inside otherwise readable files. Review flagged files manually before deleting or replacing anything.
+
+The plugin uses the local Stash API for configuration, index cross-check and optional tags. Its FFmpeg invocations restrict input protocols to local file/pipe. Nothing is uploaded; do not commit reports, database files, or private configuration into a public repository.
+
+## Testing
+
+The repository's tests use generated test media and a mock Stash API, not a live library. Test against a small isolated folder before a large production scan.

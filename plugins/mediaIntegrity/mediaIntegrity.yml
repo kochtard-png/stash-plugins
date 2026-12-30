@@ -1,0 +1,55 @@
+name: Media Integrity Checker
+description: Read and decode media files to find corruption with resumable history and optional Stash review tags.
+version: 0.1.0
+url: https://github.com/kochtard-png/stash-plugins
+settings:
+  roots:
+    displayName: Scan roots
+    description: Semicolon-separated absolute paths inside Stash. Blank uses configured library roots. For whole mounted shares use /data;/pics.
+    type: STRING
+  threads:
+    displayName: Decoder threads
+    description: Software decoder threads per file (default 2). One file at a time.
+    type: NUMBER
+  timeoutHours:
+    displayName: Decode timeout in hours
+    description: Zero or blank means no timeout. Files exceeding the limit are flagged for review.
+    type: NUMBER
+  tagAfterScan:
+    displayName: Apply review tags after full scan
+    description: Opt-in. Uses Stash metadata only and never changes media files.
+    type: BOOLEAN
+  tagPassed:
+    displayName: Apply Passed tags as well
+    description: Off by default to avoid tagging large collections unnecessarily.
+    type: BOOLEAN
+exec:
+  - python3
+  - "{pluginDir}/mediaIntegrity.py"
+interface: raw
+errLog: info
+tasks:
+  - name: Full integrity check (resume / new files)
+    description: Read every byte and decode supported media; reuse unchanged previous findings.
+    defaultArgs:
+      action: full
+  - name: Quick readability check (resume / new files)
+    description: Read every byte without decoding. Independent history from the full check.
+    defaultArgs:
+      action: quick
+  - name: Retry flagged files
+    description: Retry previously flagged full-check files and check new or modified files.
+    defaultArgs:
+      action: retry
+  - name: Fresh full integrity check
+    description: Force full validation even for previously checked unchanged files.
+    defaultArgs:
+      action: fresh
+  - name: Apply integrity review tags
+    description: Apply review tags from the most recent complete full scan to indexed scenes and images.
+    defaultArgs:
+      action: tags
+  - name: Export latest reports
+    description: Regenerate CSV reports from the latest checkpoint including interrupted scans.
+    defaultArgs:
+      action: export
