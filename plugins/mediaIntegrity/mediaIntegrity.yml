@@ -1,6 +1,6 @@
 name: Media Integrity Checker
 description: Read and decode media files to find corruption with resumable history and optional Stash review tags.
-version: 0.1.2
+version: 0.1.3
 url: https://github.com/kochtard-png/stash-plugins
 settings:
   roots:

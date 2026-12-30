@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.2
+# Media Integrity Checker v0.1.3
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -37,6 +37,22 @@ Select Full or Quick, view the latest checkpoint totals and status breakdown, an
 filter for flagged, all, unindexed or individual results. Search by path, page
 through results, and open linked Stash scenes or images. A row can display up
 to five indexed links; large multi-image archives may have more.
+
+From v0.1.3, results have compact expandable diagnostics, sortable columns
+(via the Sort by selector), and a DVD structure filter and folder grouping for
+flagged VOBs in VIDEO_TS folders. Timestamp-only diagnostics are identified
+conservatively from the saved diagnostic text; mixed or truncated messages
+remain decoder diagnostics. Grouping is for review, not DVD-aware decoding,
+and does not establish whether a disc is damaged.
+
+Use **Mark reviewed** to acknowledge an individual finding and **Reopen** to
+return it to Needs review. All flagged and Reviewed remain independently
+filterable. Acknowledgements are stored separately per scan mode and check
+identity; unchanged, reused results retain them, while new checks invalidate
+them. Changes to files become visible on the next scan, not immediately.
+The recorded status, CSV reports and optional tagging rules are unchanged.
+Acknowledging or reopening performs only a short SQLite write; no media,
+catalogue entries or tags are changed.
 
 Refresh manually while a scan is running. The view reads only committed SQLite
 checkpoints in a short read-only transaction; it does not acquire the scan's

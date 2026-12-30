@@ -5,10 +5,12 @@ import csv
 import ctypes
 import datetime as dt
 import fcntl
+import hashlib
 import http.client
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -594,32 +596,114 @@ def apply_tags(store,api,tag_passed=False):
     log(f"Applied integrity metadata updates: {changed:,} object operations")
     return {"tag_operations":changed}
 
-def review_results(directory, args):
-    """Read a bounded page of current checkpoints, even during a scan.
+# Reporting-only classifications. Never downgrade an existing scan result.
+TIMESTAMP_MESSAGE = re.compile(
+    r"(?:\[[^\]]*\]\s*)?application provided invalid, non[- ]monotonically increasing dts to muxer in stream \d+:\s*-?\d+\s*>=\s*-?\d+",
+    re.I)
+REPEATED_MESSAGE = re.compile(r"last message repeated \d+ times?",re.I)
+REVIEW_TABLE = """CREATE TABLE IF NOT EXISTS review_ack(
+    mode TEXT NOT NULL,path BLOB NOT NULL,stamp TEXT NOT NULL,status TEXT NOT NULL,
+    detail TEXT NOT NULL,checked TEXT NOT NULL,acknowledged TEXT NOT NULL,
+    PRIMARY KEY(mode,path))"""
+ACK_MATCH = ("a.mode=r.mode AND a.path=r.path AND a.stamp=r.stamp AND "
+             "a.status=r.status AND a.detail=r.detail AND a.checked=r.checked")
+SORTS = {
+    "path":"r.path ASC",
+    "path_desc":"r.path DESC",
+    "severity":"CASE r.status WHEN 'MISSING' THEN 0 WHEN 'UNREADABLE' THEN 1 "
+               "WHEN 'STAT_ERROR' THEN 1 WHEN 'ZERO_BYTES' THEN 2 "
+               "WHEN 'DECODE_REVIEW' THEN 3 WHEN 'PROBE_REVIEW' THEN 3 "
+               "WHEN 'ARCHIVE_REVIEW' THEN 3 WHEN 'CHANGED' THEN 4 "
+               "WHEN 'DECODE_TIMEOUT' THEN 4 WHEN 'UNSUPPORTED_MEDIA' THEN 4 ELSE 5 END, r.path ASC",
+    "size":"r.size DESC,r.path ASC",
+    "checked":"r.checked DESC,r.path ASC",
+}
 
-    No Store instance (exclusive writer lock), no writes, no index requests.
-    One read transaction ensures summaries, rows and links use the same snapshot.
-    """
+def dvd_group(raw):
+    parent=os.path.dirname(raw)
+    return parent if os.path.basename(parent).lower()==b"video_ts" and raw.lower().endswith(b".vob") else None
+
+def diagnostic(status, detail, raw):
+    if status not in ("DECODE_REVIEW","PROBE_REVIEW"):
+        return "other"
+    # Only label timestamp-only when the entire saved diagnostic matches the
+    # known muxer/repetition messages. The saved log can itself be truncated.
+    rest=REPEATED_MESSAGE.sub("",TIMESTAMP_MESSAGE.sub("",detail or "")).strip()
+    timing=bool(TIMESTAMP_MESSAGE.search(detail or "")) and not rest
+    if dvd_group(raw):
+        return "dvd_timestamp" if timing else "dvd_decode"
+    return "timestamp" if timing else "decode"
+
+def result_token(mode, raw, stamp, status, detail, checked):
+    encoded=json.dumps([mode,raw.hex(),stamp,status,detail,checked],ensure_ascii=True,separators=(",",":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+def set_review(directory,args):
+    """Acknowledge/reopen exactly one current stored finding, never media or tags."""
+    mode=args.get("mode")
+    key=args.get("key")
+    token=args.get("token")
+    acknowledged=args.get("acknowledged")
+    if mode not in ("full","quick") or type(acknowledged) is not bool:
+        raise ValueError("Invalid acknowledgement request")
+    if not isinstance(key,str) or not 2<=len(key)<=16384 or len(key)%2 or not re.fullmatch(r"[0-9a-f]+",key):
+        raise ValueError("Invalid file key")
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{64}",token):
+        raise ValueError("Invalid result token")
+    raw=bytes.fromhex(key)
+    path=Path(directory)/"integrity.sqlite3"
+    if not path.is_file():
+        raise ValueError("No results to review")
+    db=sqlite3.connect(path.resolve().as_uri()+"?mode=rw",uri=True,timeout=5)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        row=db.execute("""SELECT r.stamp,r.status,r.detail,r.checked FROM records r
+                         JOIN runs s ON s.mode=r.mode AND s.run=r.seen
+                         WHERE r.mode=? AND r.path=?""",(mode,raw)).fetchone()
+        if not row or row[1] not in FLAG or token!=result_token(mode,raw,*row):
+            raise ValueError("Finding has changed; refresh results before reviewing")
+        db.execute(REVIEW_TABLE)
+        if acknowledged:
+            db.execute("""INSERT OR REPLACE INTO review_ack
+                          (mode,path,stamp,status,detail,checked,acknowledged)
+                          VALUES(?,?,?,?,?,?,?)""",(mode,raw,*row,now()))
+        else:
+            db.execute("DELETE FROM review_ack WHERE mode=? AND path=?",(mode,raw))
+        db.commit()
+        return {"acknowledged":acknowledged}
+    finally:
+        db.close()
+
+def review_results(directory, args):
+    """Read a bounded page of current checkpoints, even during a scan."""
     mode=args.get("mode","full")
     selection=args.get("filter","review")
     search=args.get("search","")
     page=args.get("page",1)
+    sort=args.get("sort","path")
+    group=args.get("group","")
     if mode not in ("full","quick"):
         raise ValueError("Invalid review mode")
-    if selection not in GOOD | FLAG | {"all","review","unindexed"}:
+    if not isinstance(selection,str) or selection not in GOOD | FLAG | {"all","review","flagged","reviewed","unindexed","dvd","timestamp"}:
         raise ValueError("Invalid review filter")
+    if not isinstance(sort,str) or sort not in SORTS:
+        raise ValueError("Invalid review sort")
     if not isinstance(search,str) or len(search)>256:
         raise ValueError("Path search must be at most 256 characters")
+    if not isinstance(group,str) or len(group)>16384 or (group and (len(group)%2 or not re.fullmatch(r"[0-9a-f]+",group))):
+        raise ValueError("Invalid DVD group")
     if type(page) is not int or not 1<=page<=1000000:
         raise ValueError("Invalid review page")
     limit=50
     path=Path(directory)/"integrity.sqlite3"
-    empty={"mode":mode,"scan":None,"rows":[],"matching":0,"page":1,"page_size":limit}
+    empty={"mode":mode,"scan":None,"rows":[],"matching":0,"page":1,"page_size":limit,"dvd_groups":[]}
     if not path.is_file():
         return empty
     db=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=5)
     try:
         db.execute("PRAGMA query_only=ON")
+        db.create_function("dvd_group",1,dvd_group,deterministic=True)
+        db.create_function("diagnostic",3,diagnostic,deterministic=True)
         db.execute("BEGIN")
         run=db.execute("SELECT run,roots,started,completed,walk_errors,index_complete,skipped,checked,reused FROM runs WHERE mode=?",(mode,)).fetchone()
         if not run:
@@ -634,38 +718,65 @@ def review_results(directory, args):
         missing_links=None
         if index_complete:
             missing_links=db.execute("SELECT COUNT(*) FROM records r WHERE "+base+" AND "+unindexed,params).fetchone()[0]
+        ack_exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_ack'").fetchone()
+        ack="EXISTS(SELECT 1 FROM review_ack a WHERE "+ACK_MATCH+")" if ack_exists else "0"
+        flag_sql="r.status IN ("+",".join("?" for _ in FLAG)+")"
+        flags=sorted(FLAG)
+        flagged=sum(counts.get(status,0) for status in FLAG)
+        reviewed=db.execute("SELECT COUNT(*) FROM records r WHERE "+base+" AND "+flag_sql+" AND "+ack,[*params,*flags]).fetchone()[0] if ack_exists else 0
+        dvd_sql="r.status IN ('PROBE_REVIEW','DECODE_REVIEW') AND dvd_group(r.path) IS NOT NULL"
+        groups=db.execute("SELECT dvd_group(r.path),COUNT(*),SUM(CASE WHEN "+ack+" THEN 0 ELSE 1 END) FROM records r WHERE "+base+" AND "+dvd_sql+" GROUP BY dvd_group(r.path) ORDER BY dvd_group(r.path) LIMIT 101",params).fetchall()
+        dvd_count=db.execute("SELECT COUNT(*) FROM records r WHERE "+base+" AND "+dvd_sql,params).fetchone()[0]
         scan={"started":started,"roots":json.loads(roots),"complete":bool(complete),
               "walk_errors":errors,"index_complete":bool(index_complete),"skipped":skipped,
               "checked":checked,"reused":reused,"files":sum(counts.values()),
-              "size_bytes":sum(size for _,_,size in grouped),
-              "flagged":sum(counts.get(status,0) for status in FLAG),
+              "size_bytes":sum(size for _,_,size in grouped),"flagged":flagged,
+              "reviewed":reviewed,"pending_review":flagged-reviewed,"dvd_flagged":dvd_count,
               "unindexed_media":missing_links,"counts":counts}
         where=base
-        if selection=="review":
-            where+=" AND r.status IN ("+",".join("?" for _ in FLAG)+")"
-            params.extend(sorted(FLAG))
+        if selection in ("review","flagged","reviewed"):
+            where+=" AND "+flag_sql
+            params.extend(flags)
+            if selection=="review":
+                where+=" AND NOT "+ack
+            elif selection=="reviewed":
+                where+=" AND "+ack
         elif selection=="unindexed":
             where+=" AND "+(unindexed if index_complete else "0")
+        elif selection=="dvd":
+            where+=" AND "+dvd_sql
+        elif selection=="timestamp":
+            where+=" AND r.status IN ('DECODE_REVIEW','PROBE_REVIEW') AND diagnostic(r.status,r.detail,r.path) IN ('timestamp','dvd_timestamp')"
         elif selection!="all":
             where+=" AND r.status=?"
             params.append(selection)
+        if group:
+            where+=" AND "+dvd_sql+" AND dvd_group(r.path)=?"
+            params.append(bytes.fromhex(group))
         if search:
             where+=" AND instr(lower(CAST(r.path AS TEXT)),lower(?))>0"
             params.append(search)
         matching=db.execute("SELECT COUNT(*) FROM records r WHERE "+where,params).fetchone()[0]
         page=min(page,max(1,(matching+limit-1)//limit))
         rows=[]
-        query=("SELECT r.path,r.size,r.kind,r.status,r.detail,r.checked,"+linked+
-               " FROM records r WHERE "+where+" ORDER BY r.path LIMIT ? OFFSET ?")
-        for raw,size,kind,status,detail,stamp,indexed in db.execute(query,[*params,limit,(page-1)*limit]):
+        query=("SELECT r.path,r.size,r.kind,r.status,r.detail,r.checked,r.stamp,"+linked+","+ack+
+               " FROM records r WHERE "+where+" ORDER BY "+SORTS[sort]+" LIMIT ? OFFSET ?")
+        for raw,size,kind,status,detail,checked,stamp,indexed,acknowledged in db.execute(query,[*params,limit,(page-1)*limit]):
             links=[{"kind":k,"id":oid} for k,oid in db.execute(
                 "SELECT kind,object_id FROM links WHERE mode=? AND run=? AND path=? ORDER BY kind,object_id LIMIT 5",
                 (mode,run_id,raw))]
+            folder=dvd_group(raw) if status in ("PROBE_REVIEW","DECODE_REVIEW") else None
             rows.append({"path":display_path(raw),"size_bytes":size,"kind":kind,
-                         "status":status,"detail":detail,"checked":stamp,
+                         "status":status,"detail":detail,"checked":checked,
+                         "diagnostic":diagnostic(status,detail,raw),
+                         "dvd_group":display_path(folder) if folder else None,
+                         "reviewed":bool(acknowledged),"reviewable":status in FLAG,
+                         "key":raw.hex(),"token":result_token(mode,raw,stamp,status,detail,checked),
                          "indexed":"yes" if indexed else "no" if index_complete else "unknown",
                          "links":links})
-        return {"mode":mode,"scan":scan,"rows":rows,"matching":matching,"page":page,"page_size":limit}
+        return {"mode":mode,"scan":scan,"rows":rows,"matching":matching,"page":page,"page_size":limit,
+                "dvd_groups":[{"key":raw.hex(),"path":display_path(raw),"count":count,"pending":pending} for raw,count,pending in groups[:100]],
+                "dvd_groups_truncated":len(groups)>100}
     finally:
         db.close()
 
@@ -673,7 +784,7 @@ def review_results(directory, args):
 def main(payload):
     args=payload.get("args") or {}
     action=args.get("action","full")
-    if action not in {"full","quick","retry","fresh","tags","export","review"}:
+    if action not in {"full","quick","retry","fresh","tags","export","review","set_review"}:
         raise ValueError("Unknown task action")
     conn=payload["server_connection"]
     config_dir=conn.get("Dir") or "/config"
@@ -682,6 +793,8 @@ def main(payload):
         raise ValueError("Stash configuration directory must be absolute")
     if action=="review":
         return review_results(state_dir,args)
+    if action=="set_review":
+        return set_review(state_dir,args)
     api=Stash(conn)
     general,settings=api.config()
     store=Store(state_dir)

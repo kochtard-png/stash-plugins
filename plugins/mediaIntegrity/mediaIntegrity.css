@@ -34,3 +34,15 @@
 .mi-nav span{font-size:.85rem}
 .mi-settings-link{padding:.65rem 0}
 @media(max-width:600px){.mi-page{padding:.8rem}.mi-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.mi-controls>label{flex:1;min-width:130px}.mi-controls select{min-width:0}.mi-search{flex-basis:100%}}
+.mi-detail summary{cursor:pointer;line-height:1.4}
+.mi-detail pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:20rem;overflow:auto;font-size:.75rem;color:inherit;margin:.5rem 0 0;padding:.45rem;background:rgba(0,0,0,.12)}
+.mi-review-action{min-width:105px}
+.mi-review-action .btn{display:block;white-space:nowrap;font-size:.75rem;padding:.25rem .45rem;margin-top:.25rem}
+.mi-groups{margin:.65rem 0;border:1px solid rgba(150,160,170,.35);border-radius:.35rem;padding:.65rem .8rem;font-size:.85rem}
+.mi-groups summary{cursor:pointer;font-weight:600}
+.mi-groups p{margin:.65rem 0;opacity:.8}
+.mi-group{width:100%;display:flex;justify-content:space-between;align-items:center;gap:.8rem;text-align:left;color:inherit;background:transparent;border:1px solid rgba(150,160,170,.25);border-radius:.3rem;margin:.25rem 0;padding:.4rem .6rem}
+.mi-group span,.mi-active-group span{overflow-wrap:anywhere}
+.mi-group strong{white-space:nowrap}
+.mi-group:hover,.mi-group.selected{border-color:#7398c8}
+.mi-active-group{display:flex;align-items:center;justify-content:space-between;gap:.6rem;margin-top:.5rem}

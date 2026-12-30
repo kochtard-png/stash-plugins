@@ -1,4 +1,4 @@
-/* Read-only results view, served by Stash's own plugin API. */
+/* Results and review acknowledgements via Stash plugin API. */
 (() => {
   "use strict";
   const api = window.PluginApi;
@@ -46,10 +46,23 @@
     const [data,setData]=useState(null);
     const [loading,setLoading]=useState(true);
     const [error,setError]=useState("");
+    const [sort,setSort]=useState("path");
+    const [group,setGroup]=useState("");
+    const [mutating,setMutating]=useState(false);
+    const [actionError,setActionError]=useState("");
+    const toggleReview=async row=>{
+      setMutating(true);setActionError("");
+      try {
+        const response=await client.mutate({mutation:operation,variables:{args:{action:"set_review",mode,key:row.key,token:row.token,acknowledged:!row.reviewed}},fetchPolicy:"no-cache"});
+        if(response.data?.runPluginOperation?.acknowledged!==!row.reviewed) throw new Error("Acknowledgement not confirmed");
+        setRefresh(v=>v+1);
+      } catch(err) {setActionError(err.message||"Unable to save review");}
+      finally {setMutating(false);}
+    };
     useEffect(()=>{
       let active=true;
       setLoading(true);setError("");setData(null);
-      client.mutate({mutation:operation,variables:{args:{action:"review",mode,filter,search,page}},
+      client.mutate({mutation:operation,variables:{args:{action:"review",mode,filter,search,page,sort,group}},
         fetchPolicy:"no-cache"}).then(result=>{
         if(!active)return;
         const value=result.data?.runPluginOperation;
@@ -59,20 +72,23 @@
       }).catch(err=>{if(active)setError(err.message||"Unable to load results");})
         .finally(()=>{if(active)setLoading(false);});
       return ()=>{active=false;};
-    },[client,mode,filter,search,page,refresh]);
+    },[client,mode,filter,search,page,refresh,sort,group]);
     const scan=data?.scan;
     const pageNow=data?.page ?? page;
     const pages=Math.max(1,Math.ceil((data?.matching??0)/(data?.page_size??50)));
-    const changeMode=e=>{setMode(e.target.value);setPage(1);setFilter("review");};
-    const changeFilter=e=>{setFilter(e.target.value);setPage(1);};
+    const changeMode=e=>{setMode(e.target.value);setPage(1);setFilter("review");setGroup("");};
+    const changeFilter=e=>{setFilter(e.target.value);setGroup("");setPage(1);};
     const applySearch=e=>{e.preventDefault();setSearch(draft.trim());setPage(1);};
     const controls=h("div",{className:"mi-controls"},
       h("label",null,"Scan",h("select",{className:"form-control",value:mode,onChange:changeMode},
         h("option",{value:"full"},"Full integrity check"),h("option",{value:"quick"},"Quick readability check"))),
       h("label",null,"Show",h("select",{className:"form-control",value:filter,onChange:changeFilter},
-        h("option",{value:"review"},"Needs review"),h("option",{value:"all"},"All checked files"),
+        h("option",{value:"review"},"Needs review"),h("option",{value:"flagged"},"All flagged"),h("option",{value:"reviewed"},"Reviewed"),
+        h("option",{value:"dvd"},"DVD structure review"),h("option",{value:"timestamp"},"Timestamp diagnostics"),h("option",{value:"all"},"All checked files"),
         h("option",{value:"unindexed"},"Unindexed videos / images"),
         Object.keys(labels).map(key=>h("option",{key,value:key},label(key))))),
+      h("label",null,"Sort by",h("select",{className:"form-control",value:sort,onChange:e=>{setSort(e.target.value);setPage(1);}},
+        [["path","Path (A–Z)"],["path_desc","Path (Z–A)"],["severity","Severity"],["size","Largest first"],["checked","Recently checked"]].map(([value,title])=>h("option",{key:value,value},title)))),
       h("form",{className:"mi-search",onSubmit:applySearch},
         h("label",null,"Find path",h("input",{className:"form-control",value:draft,maxLength:256,placeholder:"Filename or folder",onChange:e=>setDraft(e.target.value)})),
         h("button",{type:"submit",className:"btn btn-secondary"},"Search"),
@@ -86,7 +102,8 @@
       const indexedUnknown=!scan.index_complete;
       const summary=h("div",{className:"mi-summary"},
         tile("Files recorded",num(scan.files)),tile("Bytes recorded",bytes(scan.size_bytes)),
-        tile("Needs review",num(scan.flagged),scan.flagged?"mi-warn-tile":""),
+        tile("Needs review",num(scan.pending_review??scan.flagged),(scan.pending_review??scan.flagged)?"mi-warn-tile":""),
+        tile("Reviewed",num(scan.reviewed)),tile("All flagged",num(scan.flagged)),
         tile("Unindexed media",scan.unindexed_media==null?"Unknown":num(scan.unindexed_media)),
         tile("Newly checked",num(scan.checked)),tile("Reused",num(scan.reused)));
       const heading=h("div",{className:"mi-run"},
@@ -98,30 +115,47 @@
         h("div",{className:"mi-root"},h("strong",null,"Roots: "),scan.roots.join("; ")));
       const breakdown=h("div",{className:"mi-breakdown"},Object.entries(scan.counts).map(([key,count])=>
         h("button",{type:"button",className:"mi-count "+(filter===key?"selected":""),key,
-          onClick:()=>{setFilter(key);setPage(1);}},statusBadge(key),h("strong",null,num(count)))));
+          onClick:()=>{setFilter(key);setGroup("");setPage(1);}},statusBadge(key),h("strong",null,num(count)))));
+      const groups=data.dvd_groups??[];
+      const groupPanel=(groups.length||group)?h("div",{className:"mi-groups"},
+        h("details",null,h("summary",null,num(scan.dvd_flagged)+" DVD findings in "+num(groups.length)+(data.dvd_groups_truncated?"+":"")+" VIDEO_TS folders"),
+          h("p",null,"Individual VOB segments may produce timestamp or audio errors when read outside DVD navigation. These findings remain flagged."),
+          groups.map(g=>h("button",{key:g.key,type:"button",className:"mi-group "+(group===g.key?"selected":""),onClick:()=>{setGroup(g.key);setFilter("dvd");setPage(1);}},h("span",null,g.path),h("strong",null,num(g.pending)+" pending / "+num(g.count)))),
+          data.dvd_groups_truncated?h("p",null,"First 100 folders shown; use path search for others."):null),
+        group?h("div",{className:"mi-active-group"},h("span",null,"Folder: "+(groups.find(g=>g.key===group)?.path??"Selected DVD folder")),btn("Clear folder",()=>{setGroup("");setPage(1);})):null):null;
       const paging=h("div",{className:"mi-pagination"},
         h("span",null,num(data.matching)+" matching files · Page "+num(pageNow)+" of "+num(pages)),
         btn("Previous",()=>setPage(Math.max(1,pageNow-1)),pageNow<=1),
         btn("Next",()=>setPage(pageNow+1),pageNow>=pages));
       const table=data.rows.length?h("div",{className:"mi-table-wrap"},
         h("table",{className:"table table-striped mi-table"},
-          h("thead",null,h("tr",null,["File / path","Size","Result","Detail","Stash","Checked"].map(title=>h("th",{key:title,scope:"col"},title)))),
-          h("tbody",null,data.rows.map(row=>h("tr",{key:row.path},
+          h("thead",null,h("tr",null,["File / path","Size","Result","Detail","Stash","Checked","Review"].map(title=>h("th",{key:title,scope:"col"},title)))),
+          h("tbody",null,data.rows.map(row=>h("tr",{key:row.key??row.path},
             h("td",{className:"mi-path"},h("div",null,row.path),h("small",null,row.kind)),
             h("td",{className:"mi-nowrap"},bytes(row.size_bytes)),
             h("td",null,statusBadge(row.status)),
-            h("td",{className:"mi-detail"},row.detail||"—"),
+            h("td",{className:"mi-detail"},
+              row.detail?h("details",null,h("summary",null,({
+                dvd_timestamp:"DVD · saved timestamp diagnostics only",
+                dvd_decode:"DVD · decoder diagnostics",
+                timestamp:"Saved timestamp diagnostics only",
+                decode:"Decoder diagnostics"
+              })[row.diagnostic]|| (row.detail.length>100?row.detail.slice(0,100)+"…":row.detail)),
+              h("pre",null,row.detail)): "—"),
             h("td",null,row.links?.length?row.links.filter(link=>["scene","image"].includes(link.kind)&&/^\d+$/.test(String(link.id))).map((link,i)=>
               h("div",{key:i},h(Link,{to:"/"+link.kind+"s/"+link.id},link.kind+" "+link.id)))
               : row.indexed==="yes"?"Indexed":row.indexed==="no"?"Not indexed":"Unknown"),
-            h("td",{className:"mi-nowrap"},row.checked?new Date(row.checked).toLocaleString():"—")))))) :
-        h("p",{className:"mi-message"},filter==="unindexed"&&indexedUnknown?"Index cross-check is incomplete; unindexed findings are not yet available.":filter==="review"&&!search?"No files currently need review.":"No matching files.");
-      content=h(React.Fragment,null,heading,summary,breakdown,paging,table);
+            h("td",{className:"mi-nowrap"},row.checked?new Date(row.checked).toLocaleString():"—"),
+            h("td",{className:"mi-review-action"},row.reviewable?h(React.Fragment,null,
+              row.reviewed?h("span",{className:"mi-status mi-neutral"},"Reviewed"):null,
+              btn(row.reviewed?"Reopen":"Mark reviewed",()=>toggleReview(row),mutating,{title:row.reviewed?"Return finding to review queue":"Acknowledge this check without changing its result"})): "—")))))) :
+        h("p",{className:"mi-message"},filter==="unindexed"&&indexedUnknown?"Index cross-check is incomplete; unindexed findings are not yet available.":filter==="review"&&!search?"No unreviewed findings.":"No matching files.");
+      content=h(React.Fragment,null,heading,summary,breakdown,groupPanel,paging,table);
     }
     return h("section",{className:"mi-page"},
       h("h2",null,"Media Integrity Checker"),
-      controls,content,
-      h("p",{className:"mi-footnote"},"Read-only view of the latest checkpoint for each scan mode. Decoder errors need manual review; unindexed files and readable-only checks do not prove corruption. Refresh to see newly recorded files."));
+      controls,actionError?h("div",{role:"alert",className:"alert alert-danger"},actionError):null,content,
+      h("p",{className:"mi-footnote"},"Latest checkpoint for each scan mode. Mark reviewed acknowledges a specific check; it does not repair media or change the recorded result. A new check can reopen a finding. Decoder errors need manual review; unindexed files and readable-only checks do not prove corruption."));
   }
   api.register.route(route,Results);
   api.patch.before("MainNavBar.UtilityItems",props=>[{children:h(React.Fragment,null,props.children,

@@ -5,7 +5,7 @@ const fs=require("node:fs");
 const vm=require("node:vm");
 const path=require("node:path");
 let route,render,patches={},values=[],updates=[],effects=[],index=0,request;
-const client={mutate:args=>{request=args;return Promise.resolve({data:{runPluginOperation:{rows:[],matching:0}}});}};
+const client={mutate:args=>{request=args;return Promise.resolve({data:{runPluginOperation:args.variables.args.action==="set_review"?{acknowledged:args.variables.args.acknowledged}:{rows:[],matching:0}}});}};
 const React={
   Fragment:"fragment",
   createElement:(tag,props,...children)=>({tag,props:props||{},children}),
@@ -38,12 +38,19 @@ assert.equal(request.variables.args.mode,"full");
 assert.match(request.mutation,/runPluginOperation/);
 assert.match(flatten(tree(["full","review","","",1,0,{scan:null,rows:[],matching:0,page:1,page_size:50},false,""])),/No results yet/);
 const data={scan:{complete:false,started:"2026-12-30T00:00:00Z",roots:["/data"],walk_errors:0,index_complete:true,skipped:0,files:60,flagged:60,size_bytes:1000,checked:60,reused:0,unindexed_media:2,counts:{DECODE_REVIEW:60}},
-  rows:[{path:"/data/<test>.mp4",size_bytes:1000,status:"DECODE_REVIEW",kind:"video",detail:"decoder error",checked:"2026-12-30T00:00:00Z",indexed:"yes",links:[{kind:"scene",id:"123"}]}],
+  rows:[{path:"/data/<test>.mp4",size_bytes:1000,status:"DECODE_REVIEW",kind:"video",detail:"decoder error",checked:"2026-12-30T00:00:00Z",indexed:"yes",reviewable:true,reviewed:false,key:"abcd",token:"token",diagnostic:"dvd_decode",links:[{kind:"scene",id:"123"}]}],
   matching:60,page:1,page_size:50};
 let view=tree(["full","review","","",1,0,data,false,""]);
 assert.match(flatten(view),/Incomplete — live or interrupted/);
 assert.match(flatten(view),/\/data\/<test>\.mp4/);
 assert.match(flatten(view),/decoder error/);
+assert.equal(nodes(view,"details").length,1);
+assert.match(flatten(view),/DVD · decoder diagnostics/);
+const review=nodes(view,"button").find(b=>flatten(b)==="Mark reviewed");
+assert.ok(review);review.props.onClick();
+assert.equal(request.variables.args.action,"set_review");
+assert.equal(request.variables.args.acknowledged,true);
+assert.equal(request.variables.args.key,"abcd");
 assert.equal(nodes(view,"Link")[0].props.to,"/scenes/123");
 const next=nodes(view,"button").find(b=>flatten(b)==="Next");
 assert.ok(!next.props.disabled);next.props.onClick();

@@ -1,4 +1,4 @@
-"""Exercise read-only review operations, including a concurrently held writer lock."""
+"""Exercise review reads and explicit, revision-bound acknowledgements."""
 import importlib.util
 import json
 from pathlib import Path
@@ -65,8 +65,59 @@ class ReviewResults(unittest.TestCase):
         # An operation remains read-only, even with the actual scan lock held.
         self.assertEqual(db.execute("SELECT COUNT(*) FROM records").fetchone()[0],62)
 
+    def test_acknowledgement_and_dvd_groups(self):
+        store=plugin.Store(str(self.directory))
+        self.addCleanup(store.close)
+        db=store.db
+        db.execute("INSERT INTO runs VALUES(?,?,?,?,1,0,1,0,4,0)",
+                   ("full","run",json.dumps(["/data"]),"2026-12-30T20:20:00+00:00"))
+        timing="[null @ 0x123] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 20 >= 19"
+        cases=[
+            (b"/data/disc1/VIDEO_TS/VTS_01_0.VOB",100,timing),
+            (b"/data/disc1/VIDEO_TS/VTS_01_1.VOB",200,timing+" [ac3] incomplete frame"),
+            (b"/data/disc2/video_ts/VTS_01_0.vob",300,timing+" Last message repeated 2 times"),
+            (b"/data/standalone.vob",400,"[ac3] incomplete frame"),
+        ]
+        for raw,size,detail in cases:
+            db.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?)",
+                       ("full",raw,"stamp",size,"video","DECODE_REVIEW",detail,"2026-12-30T20:20:01+00:00","run"))
+        db.commit()
+        result=self.review()
+        self.assertEqual(result["scan"]["pending_review"],4)
+        self.assertEqual(result["scan"]["dvd_flagged"],3)
+        self.assertEqual([g["count"] for g in result["dvd_groups"]],[2,1])
+        self.assertEqual([r["diagnostic"] for r in result["rows"]],["dvd_timestamp","dvd_decode","dvd_timestamp","decode"])
+        self.assertEqual(self.review(filter="timestamp")["matching"],2)
+        self.assertEqual(self.review(filter="dvd",group=result["dvd_groups"][0]["key"])["matching"],2)
+        self.assertEqual(self.review(sort="size")["rows"][0]["path"],"/data/standalone.vob")
+        self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='review_ack'").fetchone())
+        row=result["rows"][0]
+        def acknowledge(row,value):
+            return plugin.main({"server_connection":{"Dir":str(self.config)},"args":{
+                "action":"set_review","mode":"full","key":row["key"],"token":row["token"],"acknowledged":value}})
+        self.assertEqual(acknowledge(row,True),{"acknowledged":True})
+        self.assertEqual(self.review()["matching"],3)
+        self.assertEqual(self.review()["scan"]["flagged"],4)
+        self.assertEqual(self.review()["dvd_groups"][0]["pending"],1)
+        self.assertEqual(self.review(filter="reviewed")["matching"],1)
+        self.assertEqual(self.review(filter="flagged")["matching"],4)
+        self.assertEqual(acknowledge(row,False),{"acknowledged":False})
+        self.assertEqual(self.review()["matching"],4)
+        acknowledge(row,True)
+        db.execute("UPDATE runs SET run='next' WHERE mode='full'")
+        db.execute("UPDATE records SET seen='next' WHERE mode='full'")
+        db.commit()
+        self.assertEqual(self.review(filter="reviewed")["matching"],1)
+        db.execute("UPDATE records SET checked='2026-12-31T00:00:00+00:00' WHERE path=?",(cases[0][0],))
+        db.commit()
+        self.assertEqual(self.review()["matching"],4)
+        self.assertEqual(self.review(filter="reviewed")["matching"],0)
+        with self.assertRaises(ValueError):
+            acknowledge(row,True)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM records WHERE status='DECODE_REVIEW'").fetchone()[0],4)
+
     def test_invalid_input(self):
-        for kwargs in ({"mode":"bad"},{"filter":"bad"},{"page":0},{"page":True},{"search":"a"*257}):
+        for kwargs in ({"mode":"bad"},{"filter":"bad"},{"page":0},{"page":True},{"search":"a"*257},{"sort":"bad"},{"group":"xyz"}):
             with self.subTest(kwargs=kwargs),self.assertRaises(ValueError):
                 self.review(**kwargs)
 
