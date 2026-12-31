@@ -157,3 +157,15 @@ const last=nodes(bulkView,"button").find(b=>flatten(b)==="Last");
 assert.ok(last);last.props.onClick();
 assert.ok(updates.some(update=>update[0]===4&&update[1]===2));
 console.log("PASS: review route, navigation patches, operation, empty/partial/error states, indexed link, pagination");
+const secondData={...data,scan:{...data.scan,complete:true,tolerant_counts:{PENDING:58,COMPLETE:1,FAILED:1},priority_review:59},
+ rows:[{...data.rows[0],second_pass:{result:"COMPLETE",detail:"decoded to end with warnings",checked:"2026-12-31T00:00:00Z"}}]};
+view=tree(["full","review","","",1,0,secondData,false,""]);
+assert.match(flatten(view),/Tolerant decode completed/);
+assert.match(flatten(view),/decoded to end with warnings/);
+assert.match(flatten(view),/Priority review/);
+const secondButton=nodes(view,"button").find(b=>flatten(b)==="Queue second pass");
+assert.ok(secondButton&&!secondButton.props.disabled);
+secondButton.props.onClick();
+assert.equal(request.variables.args.action,"tolerant_review");
+view=tree(["full","review","","",1,0,{...secondData,scan:{...secondData.scan,complete:false}},false,""]);
+assert.ok(nodes(view,"button").find(b=>flatten(b)==="Queue second pass").props.disabled);

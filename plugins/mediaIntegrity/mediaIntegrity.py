@@ -1513,6 +1513,133 @@ REVIEW_TABLE = """CREATE TABLE IF NOT EXISTS review_ack(
     PRIMARY KEY(mode,path))"""
 ACK_MATCH = ("a.mode=r.mode AND a.path=r.path AND a.stamp=r.stamp AND "
              "a.status=r.status AND a.detail=r.detail AND a.checked=r.checked")
+TOLERANT_TABLE = """CREATE TABLE IF NOT EXISTS tolerant_checks(
+    path BLOB PRIMARY KEY, stamp TEXT NOT NULL, strict_status TEXT NOT NULL,
+    strict_detail TEXT NOT NULL, strict_checked TEXT NOT NULL, version INTEGER NOT NULL,
+    result TEXT NOT NULL, detail TEXT NOT NULL, checked TEXT NOT NULL)"""
+TOLERANT_VERSION = 1
+TOLERANT_MATCH = ("r.mode='full' AND t.path=r.path AND t.stamp=r.stamp AND "
+                  "t.strict_status=r.status AND t.strict_detail=r.detail AND t.strict_checked=r.checked "
+                  "AND t.version="+str(TOLERANT_VERSION))
+TOLERANT_ELIGIBLE = ("r.mode='full' AND r.kind='video' AND "
+                     "r.status IN ('DECODE_REVIEW','PROBE_REVIEW','DECODE_TIMEOUT','UNSUPPORTED_MEDIA')")
+
+def tolerant_decode(path,ffprobe,ffmpeg,threads,timeout):
+    """Tolerant software decode of each video/audio stream independently.
+    The default FFmpeg recovery policy is retained; never suppress errors.
+    Completion is evidence for review, not proof of visual/audio integrity."""
+    try:
+        probe=command([ffprobe,"-v","error","-protocol_whitelist","file,pipe",
+            "-show_entries","stream=index,codec_type,codec_name,duration,nb_frames:stream_disposition=attached_pic:format=duration",
+            "-of","json",path],120)
+        info=json.loads(probe.stdout)
+        streams=[v for v in info["streams"] if v.get("codec_type") in ("video","audio") and not v.get("disposition",{}).get("attached_pic",0)]
+    except (OSError,subprocess.TimeoutExpired,ValueError,KeyError,TypeError):
+        return "INCONCLUSIVE","Unable to establish stream metadata for the second pass"
+    if not any(v.get("codec_type")=="video" for v in streams):
+        return "INCONCLUSIVE","No primary video stream identified"
+    def positive(value):
+        try:
+            v=float(value)
+            return v if math.isfinite(v) and v>0 else None
+        except (TypeError,ValueError): return None
+    duration=positive(info.get("format",{}).get("duration"))
+    messages=[]
+    uncertain=False
+    if probe.returncode or probe.stderr.strip():
+        messages.append("Probe diagnostics: "+errtext(probe))
+        uncertain=True
+    for stream in streams:
+        kind,index=stream.get("codec_type"),stream.get("index")
+        if type(index) is not int or index<0:
+            return "INCONCLUSIVE","Invalid stream index"
+        expected=positive(stream.get("duration")) or duration
+        try:
+            code,errors,metrics=decode_command([ffmpeg,"-nostdin","-hide_banner","-loglevel","error",
+                "-protocol_whitelist","file,pipe","-threads",str(threads),"-i",path,
+                "-map",f"0:{index}","-sn","-dn",*(["-fps_mode","passthrough"] if kind=="video" else []),
+                "-filter_threads","1","-filter_complex_threads","1","-nostats","-progress","pipe:1",
+                "-f","null","-"],timeout or None)
+        except (OSError,subprocess.TimeoutExpired) as exc:
+            return "INCONCLUSIVE",f"Stream {index}: second pass could not finish: "+clean(exc,500)
+        decoded=metrics.get("out_time_us",0)/1e6
+        frames=metrics.get("frame",0)
+        # Keep enough information to explain why a stream was prioritised.
+        detail=f"Stream {index} ({kind}): decoded {decoded:.1f}s"+(f" / {expected:.1f}s" if expected else " (duration unknown)")
+        diagnostic_text=clean(errors.decode("utf-8","replace"),600)
+        if diagnostic_text: detail+="; "+diagnostic_text
+        if code:
+            return ("INCONCLUSIVE" if unsupported(diagnostic_text) else "FAILED"),detail+f"; FFmpeg exit {code}"
+        if (kind=="video" and frames<=0) or decoded<=0:
+            return "FAILED",detail+"; no decoded output"
+        if expected is None:
+            uncertain=True
+        elif expected-decoded>max(2,expected*.01):
+            return "FAILED",detail+"; output ended substantially before expected duration"
+        expected_frames=positive(stream.get("nb_frames")) if kind=="video" else None
+        if expected_frames and frames<expected_frames*.95:
+            return "FAILED",detail+f"; only {frames} / {int(expected_frames)} video frames"
+        messages.append(detail)
+    if dvd_group(os.fsencode(path)):
+        uncertain=True
+        messages.append("Standalone DVD segment cannot establish navigation-aware playback")
+    return ("INCONCLUSIVE" if uncertain else "COMPLETE"),clean(" | ".join(messages),1800)
+
+def run_tolerant_review(store,ffprobe,ffmpeg,threads,timeout):
+    db=store.db
+    current=db.execute("SELECT run,roots,completed FROM runs WHERE mode='full'").fetchone()
+    if not current or not current[2]:
+        raise ValueError("Complete a full integrity check before running the second pass")
+    run,roots,_=current
+    roots=[(root,os.path.realpath(root)) for root in json.loads(roots)]
+    db.execute(TOLERANT_TABLE)
+    db.commit()
+    where="r.seen=? AND "+TOLERANT_ELIGIBLE+" AND NOT EXISTS(SELECT 1 FROM tolerant_checks t WHERE "+TOLERANT_MATCH+")"
+    count=db.execute("SELECT COUNT(*) FROM records r WHERE "+where,(run,)).fetchone()[0]
+    log(f"Second pass: {count:,} original video findings without a current tolerant result")
+    progress(0)
+    done=0
+    counts=collections.Counter()
+    last=None
+    while True:
+        sql="SELECT r.path,r.stamp,r.status,r.detail,r.checked FROM records r WHERE "+where
+        args=[run]
+        if last is not None:
+            sql+=" AND r.path>?"
+            args.append(last)
+        rows=db.execute(sql+" ORDER BY r.path LIMIT 100",args).fetchall()
+        if not rows: break
+        for raw,stamp,status,detail,checked in rows:
+            last=raw
+            path=os.fsdecode(raw)
+            def unchanged():
+                try:
+                    return any(inside(path,root) and os.path.realpath(path)==os.path.join(real,os.path.relpath(path,root)) for root,real in roots) and stat.S_ISREG((st:=os.lstat(path)).st_mode) and json.dumps([VERSION,*signature(st)])==stamp
+                except OSError: return False
+            if not unchanged():
+                result,reason="INCONCLUSIVE","File missing, changed or outside saved scan roots; run a new strict check"
+            else:
+                result,reason=tolerant_decode(path,ffprobe,ffmpeg,threads,timeout)
+                if not unchanged():
+                    result,reason="INCONCLUSIVE","File changed during second pass; run a new strict check"
+            db.execute("INSERT OR REPLACE INTO tolerant_checks VALUES(?,?,?,?,?,?,?,?,?)",
+                       (raw,stamp,status,detail,checked,TOLERANT_VERSION,result,reason,now()))
+            db.commit()
+            done+=1
+            counts[result]+=1
+            log(f"Second pass {done:,}/{count:,}: {result} — {display_path(raw)}")
+            progress(done/max(1,count))
+    # Export the separate classifications without rewriting the full inventory.
+    filename=os.path.join(store.directory,"full-second-pass.csv")
+    with open(filename+".tmp","w",encoding="utf-8",newline="") as f:
+        writer=csv.writer(f)
+        writer.writerow(["path","strict_status","second_pass","second_pass_detail","checked_utc"])
+        for raw,status,result,detail,checked in db.execute("SELECT r.path,r.status,t.result,t.detail,t.checked FROM records r JOIN tolerant_checks t ON "+TOLERANT_MATCH+" WHERE r.seen=? ORDER BY r.path",(run,)):
+            writer.writerow([display_path(raw),status,result,detail,checked])
+    os.replace(filename+".tmp",filename)
+    progress(1)
+    return {"checked":done,"results":dict(counts),"report":filename}
+
 SORTS = {
     "path":"r.path ASC",
     "path_desc":"r.path DESC",
@@ -1655,7 +1782,7 @@ def review_results(directory, args):
     group=args.get("group","")
     if mode not in ("full","quick"):
         raise ValueError("Invalid review mode")
-    if not isinstance(selection,str) or selection not in GOOD | FLAG | {"all","review","flagged","reviewed","unindexed","dvd","timestamp"}:
+    if not isinstance(selection,str) or selection not in GOOD | FLAG | {"all","review","flagged","reviewed","unindexed","dvd","timestamp","priority","tolerant_complete","tolerant_failed","tolerant_inconclusive","tolerant_pending"}:
         raise ValueError("Invalid review filter")
     if not isinstance(sort,str) or sort not in SORTS:
         raise ValueError("Invalid review sort")
@@ -1698,6 +1825,14 @@ def review_results(directory, args):
         flags=sorted(FLAG)
         flagged=sum(counts.get(status,0) for status in FLAG)
         reviewed=db.execute("SELECT COUNT(*) FROM records r WHERE "+base+" AND "+flag_sql+" AND "+ack,[*params,*flags]).fetchone()[0] if ack_exists else 0
+        tol_exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tolerant_checks'").fetchone()
+        tol="(SELECT t.result FROM tolerant_checks t WHERE "+TOLERANT_MATCH+")" if tol_exists and mode=="full" else "NULL"
+        tol_counts={}
+        completed_unreviewed=0
+        if mode=="full":
+            for result,n,unreviewed in db.execute("SELECT "+tol+",COUNT(*),SUM(CASE WHEN "+ack+" THEN 0 ELSE 1 END) FROM records r WHERE "+base+" AND "+TOLERANT_ELIGIBLE+" GROUP BY 1",params):
+                tol_counts[result or "PENDING"]=n
+                if result=="COMPLETE": completed_unreviewed=unreviewed
         dvd_sql="r.status IN ('PROBE_REVIEW','DECODE_REVIEW') AND dvd_group(r.path) IS NOT NULL"
         groups=db.execute("SELECT dvd_group(r.path),COUNT(*),SUM(CASE WHEN "+ack+" THEN 0 ELSE 1 END) FROM records r WHERE "+base+" AND "+dvd_sql+" GROUP BY dvd_group(r.path) ORDER BY dvd_group(r.path) LIMIT 101",params).fetchall()
         dvd_count=db.execute("SELECT COUNT(*) FROM records r WHERE "+base+" AND "+dvd_sql,params).fetchone()[0]
@@ -1705,7 +1840,7 @@ def review_results(directory, args):
               "walk_errors":errors,"index_complete":bool(index_complete),"index_mode":scope,"index_coverage":index_coverage,"skipped":skipped,
               "checked":checked,"reused":reused,"files":sum(counts.values()),
               "size_bytes":sum(size for _,_,size in grouped),"flagged":flagged,
-              "reviewed":reviewed,"pending_review":flagged-reviewed,"dvd_flagged":dvd_count,
+              "reviewed":reviewed,"pending_review":flagged-reviewed,"priority_review":flagged-reviewed-completed_unreviewed,"tolerant_counts":tol_counts,"dvd_flagged":dvd_count,
               "unindexed_media":missing_links,"counts":counts}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_progress'").fetchone():
             snapshot=db.execute("SELECT state FROM scan_progress WHERE mode=? AND run=?",(mode,run_id)).fetchone()
@@ -1721,6 +1856,12 @@ def review_results(directory, args):
                 where+=" AND NOT "+ack
             elif selection=="reviewed":
                 where+=" AND "+ack
+        elif selection=="priority":
+            where+=" AND "+flag_sql+" AND NOT "+ack+" AND COALESCE("+tol+",'')!='COMPLETE'"
+            params.extend(flags)
+        elif selection.startswith("tolerant_"):
+            where+=" AND "+TOLERANT_ELIGIBLE+" AND COALESCE("+tol+",'PENDING')=?"
+            params.append(selection.split("_",1)[1].upper())
         elif selection=="unindexed":
             where+=" AND "+(unindexed if index_coverage else "0")
         elif selection=="dvd":
@@ -1746,9 +1887,12 @@ def review_results(directory, args):
                 "SELECT kind,object_id FROM links WHERE mode=? AND run=? AND path=? ORDER BY kind,object_id LIMIT 5",
                 (mode,run_id,raw))]
             folder=dvd_group(raw) if status in ("PROBE_REVIEW","DECODE_REVIEW") else None
+            second=None
+            if tol_exists and mode=="full":
+                second=db.execute("SELECT t.result,t.detail,t.checked FROM tolerant_checks t WHERE t.path=? AND t.stamp=? AND t.strict_status=? AND t.strict_detail=? AND t.strict_checked=? AND t.version=?", (raw,stamp,status,detail,checked,TOLERANT_VERSION)).fetchone()
             rows.append({"path":display_path(raw),"size_bytes":size,"kind":kind,
                          "status":status,"detail":detail,"checked":checked,
-                         "diagnostic":diagnostic(status,detail,raw),
+                         "diagnostic":diagnostic(status,detail,raw),"second_pass":dict(zip(("result","detail","checked"),second)) if second else None,
                          "dvd_group":display_path(folder) if folder else None,
                          "reviewed":bool(acknowledged),"reviewable":status in FLAG,
                          "key":raw.hex(),"token":result_token(mode,raw,stamp,status,detail,checked),
@@ -1797,7 +1941,7 @@ def media_worker(payload):
 def main(payload):
     args=payload.get("args") or {}
     action=args.get("action","full")
-    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers"} | set(RESUME_ACTIONS):
+    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review"} | set(RESUME_ACTIONS):
         raise ValueError("Unknown task action")
     conn=payload["server_connection"]
     config_dir=conn.get("Dir") or "/config"
@@ -1823,6 +1967,12 @@ def main(payload):
             return {"reports":[store.export(m) for m in ("full","quick")]}
         if action=="tags":
             return apply_tags(store,api,bool(settings.get("tagPassed",False)))
+        if action=="tolerant_review":
+            threads=max(1,min(16,int(settings.get("threads") or 2)))
+            timeout=float(settings.get("timeoutHours") or 0)*3600
+            if not math.isfinite(timeout) or timeout<0:
+                raise ValueError("Invalid decoder timeout")
+            return run_tolerant_review(store,binary(general.get("ffprobePath"),"ffprobe"),binary(general.get("ffmpegPath"),"ffmpeg"),threads,timeout)
         configured=(settings.get("roots") or "").strip()
         roots=normalize_roots([p.strip() for p in configured.replace("\n",";").split(";") if p.strip()]
              if configured else [x["path"] for x in general.get("stashes",[])], state_dir)

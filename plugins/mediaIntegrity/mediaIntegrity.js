@@ -46,6 +46,8 @@
     DECODE_TIMEOUT:"Decode timeout", CHANGED:"Changed during check",
     STAT_ERROR:"Filesystem error", MISSING:"Missing file", ARCHIVE_REVIEW:"Archive error — review"
   };
+  const secondLabels={COMPLETE:"Tolerant decode completed",FAILED:"Second pass failed",INCONCLUSIVE:"Second pass inconclusive"};
+  const secondBadge=result=>h("span",{className:"mi-status "+(result==="COMPLETE"?"mi-neutral":"mi-review")},secondLabels[result]||result);
   const good = new Set(["DECODE_OK","DECODE_OK_VAAPI","DECODE_OK_CUDA","DECODE_OK_QSV","ARCHIVE_CRC_OK","READ_OK_UNVERIFIED","IGNORED_MARKER"]);
   const label = value => labels[value] || value;
   const num = value => fmt.format(value ?? 0);
@@ -258,6 +260,17 @@
       }catch(err){setSubmitError(err.message||"Unable to queue check");}
       finally{setSubmitting(false);}
     };
+    const submitSecondPass=async()=>{
+      if(submitting||scanRunning||!data?.scan?.complete||!data.scan.tolerant_counts?.PENDING)return;
+      setSubmitting(true);setSubmitMessage("");setSubmitError("");setActionError("");
+      try{
+        const result=await client.mutate({mutation:queueTask,variables:{args:{action:"tolerant_review"},description:"Media Integrity Checker: tolerant second pass"}});
+        const id=result.data?.runPluginTask;
+        if(id==null||id==="")throw new Error("Stash did not return a task ID");
+        setSubmitMessage("Last submitted — Stash job "+id+": tolerant second pass. Refresh results to see completed second-pass findings.");
+      }catch(err){setActionError(err.message||"Unable to queue second pass");}
+      finally{setSubmitting(false);}
+    };
     useEffect(()=>{
       let active=true, timer;
       async function poll(){
@@ -380,7 +393,9 @@
       h("label",null,"View results for",h("select",{className:"form-control",value:mode,onChange:changeMode},
         h("option",{value:"full"},"Full integrity check"),h("option",{value:"quick"},"Quick readability check"))),
       h("label",null,"Show",h("select",{className:"form-control",value:filter,onChange:changeFilter},
-        h("option",{value:"review"},"Needs review"),h("option",{value:"flagged"},"All flagged"),h("option",{value:"reviewed"},"Reviewed"),
+        h("option",{value:"review"},"Needs review — all unreviewed"),mode==="full"?[
+          ["priority","Priority review"],["tolerant_pending","Second pass pending"],["tolerant_complete","Tolerant decode completed"],["tolerant_failed","Second pass failed"],["tolerant_inconclusive","Second pass inconclusive"]
+        ].map(([value,title])=>h("option",{key:value,value},title)):null,h("option",{value:"flagged"},"All flagged"),h("option",{value:"reviewed"},"Reviewed"),
         h("option",{value:"dvd"},"DVD structure review"),h("option",{value:"timestamp"},"Timestamp diagnostics"),h("option",{value:"all"},"All checked files"),
         h("option",{value:"unindexed"},"Unindexed videos / images"),
         Object.keys(labels).map(key=>h("option",{key,value:key},label(key))))),
@@ -416,6 +431,18 @@
       const breakdown=h("div",{className:"mi-breakdown"},Object.entries(scan.counts).map(([key,count])=>
         h("button",{type:"button",className:"mi-count "+(filter===key?"selected":""),key,
           onClick:()=>{setFilter(key);setGroup("");setPage(1);}},statusBadge(key),h("strong",null,num(count)))));
+      const secondPanel=mode==="full"&&scan.tolerant_counts?h("div",{className:"mi-groups"},
+        h("div",{className:"mi-run"},h("strong",null,"Tolerant second pass (flagged videos)"),
+          btn(submitting?"Submitting…":"Queue second pass",submitSecondPass,submitting||scanRunning||!scan.complete||!scan.tolerant_counts.PENDING)),
+        h("p",null,scan.complete?"Uses CPU decoding to check whether flagged videos produce output through their expected duration. Original findings and manual review status are retained.":"Available after the full scan completes."),
+        h("div",{className:"mi-breakdown"},[
+          ["priority","Priority review",scan.priority_review],
+          ["tolerant_pending","Pending",scan.tolerant_counts.PENDING],
+          ["tolerant_complete","Tolerant decode completed",scan.tolerant_counts.COMPLETE],
+          ["tolerant_failed","Second pass failed",scan.tolerant_counts.FAILED],
+          ["tolerant_inconclusive","Inconclusive",scan.tolerant_counts.INCONCLUSIVE]
+        ].map(([value,title,count])=>h("button",{key:value,type:"button",className:"mi-count "+(filter===value?"selected":""),onClick:()=>{setFilter(value);setGroup("");setPage(1);}},title,h("strong",null,num(count))))),
+        h("p",{className:"mi-footnote"},"Priority review excludes completed tolerant decodes, but includes failed, inconclusive and pending findings as well as other unreviewed errors. A completed tolerant decode may still contain playback defects. Refresh results during or after the task.")):null;
       const groups=data.dvd_groups??[];
       const groupPanel=(groups.length||group)?h("div",{className:"mi-groups"},
         h("details",null,h("summary",null,num(scan.dvd_flagged)+" DVD findings in "+num(groups.length)+(data.dvd_groups_truncated?"+":"")+" VIDEO_TS folders"),
@@ -457,7 +484,7 @@
             h("td",null,row.reviewable?h("input",{type:"checkbox",checked:selectedKeys.has(row.key),disabled:mutating,"aria-label":"Select finding",onChange:e=>selectRows([row],e.target.checked)}):null),
             h("td",{className:"mi-path"},h("div",null,row.path),h("small",null,row.kind)),
             h("td",{className:"mi-nowrap"},bytes(row.size_bytes)),
-            h("td",null,statusBadge(row.status)),
+            h("td",null,statusBadge(row.status),row.second_pass?h("div",null,secondBadge(row.second_pass.result)):null),
             h("td",{className:"mi-detail"},
               row.detail?h("details",null,h("summary",null,({
                 dvd_timestamp:"DVD · saved timestamp diagnostics only",
@@ -465,7 +492,8 @@
                 timestamp:"Saved timestamp diagnostics only",
                 decode:"Decoder diagnostics"
               })[row.diagnostic]|| (row.detail.length>100?row.detail.slice(0,100)+"…":row.detail)),
-              h("pre",null,row.detail)): "—"),
+              h("pre",null,row.detail)): "—",
+              row.second_pass?h("details",null,h("summary",null,"Second pass · "+secondLabels[row.second_pass.result]),h("pre",null,row.second_pass.detail),h("small",null,"Checked: "+new Date(row.second_pass.checked).toLocaleString())):null),
             h("td",null,row.links?.length?row.links.filter(link=>["scene","image","file"].includes(link.kind)&&/^\d+$/.test(String(link.id))).map((link,i)=>
               h("div",{key:i},link.kind==="file"?"Indexed file "+link.id:h(Link,{to:"/"+link.kind+"s/"+link.id},link.kind+" "+link.id)))
               : row.indexed==="yes"?"Indexed":row.indexed==="no"?"Not indexed":"Unknown"),
@@ -474,7 +502,7 @@
               row.reviewed?h("span",{className:"mi-status mi-neutral"},"Reviewed"):null,
               btn(row.reviewed?"Reopen":"Mark reviewed",()=>toggleReview(row),mutating,{title:row.reviewed?"Return finding to review queue":"Acknowledge this check without changing its result"})): "—")))))) :
         h("p",{className:"mi-message"},filter==="unindexed"&&indexedUnknown?"Index coverage is skipped, incomplete or limited; unindexed findings are not available.":filter==="review"&&!search?"No unreviewed findings.":"No matching files.");
-      content=h(React.Fragment,null,heading,summary,breakdown,groupPanel,bulk,paging("top"),table,paging("bottom"));
+      content=h(React.Fragment,null,heading,summary,breakdown,secondPanel,groupPanel,bulk,paging("top"),table,paging("bottom"));
     }
     return h("section",{className:"mi-page"},
       h("h2",null,"Media Integrity Checker"),

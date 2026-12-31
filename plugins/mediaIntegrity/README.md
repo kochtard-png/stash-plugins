@@ -297,6 +297,32 @@ The recorded status, CSV reports and optional tagging rules are unchanged.
 Acknowledging or reopening performs only a short SQLite write; no media,
 catalogue entries or tags are changed.
 
+### Tolerant second pass (v0.1.14)
+
+After a complete full check, use **Queue second pass** in the results panel
+(or the corresponding Stash task). This checks only videos with strict
+decode/probe findings, timeouts or unsupported-media findings. It does not
+enumerate or cross-check the library again. It uses a single software
+decoder, checks each primary video and audio stream separately with FFmpeg's
+normal error recovery, and measures decoded duration and available frame
+counts. The configured per-stream decode timeout applies.
+
+- **Tolerant decode completed:** output reached the expected end; errors may
+  still have been concealed or frames lost. This is not a clean strict pass.
+- **Second pass failed:** decoding failed or output stopped substantially
+  early. Prioritise manual review.
+- **Inconclusive:** validation could not establish completion, e.g. unknown
+  duration, unsupported decoder, timeout, changed file or standalone DVD VOB.
+- **Pending:** no second-pass result matching the current strict finding.
+
+**Priority review** excludes only unacknowledged findings with a completed
+tolerant decode. **Needs review** and **All flagged** still show original
+findings. No files, strict results, tags or manual acknowledgements are
+modified. Results are saved separately; rerunning the task skips findings
+already checked against the same strict result. New strict findings invalidate
+old second-pass results. The separate `full-second-pass.csv` report contains
+second-pass diagnostics. Refresh results for the latest classifications.
+
 ### Bulk review and direct pagination (v0.1.8)
 
 Select reviewable rows with the checkboxes or **Select page**. Selections

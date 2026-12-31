@@ -1,6 +1,6 @@
 name: Media Integrity Checker
 description: Configure and start checks from the Integrity page. Native Stash scan tasks use CPU-only defaults.
-version: 0.1.13
+version: 0.1.14
 url: https://github.com/kochtard-png/stash-plugins
 settings:
   roots:
@@ -90,6 +90,10 @@ tasks:
     description: CPU-only shortcut. Force full validation even for previously checked unchanged files. Use Integrity to select GPUs.
     defaultArgs:
       action: fresh
+  - name: Tolerant second pass (flagged videos)
+    description: Check flagged videos from the latest complete full scan using tolerant CPU decoding. Keep strict results and review acknowledgements unchanged.
+    defaultArgs:
+      action: tolerant_review
   - name: Apply integrity review tags
     description: Apply review tags from the most recent complete full scan to indexed scenes and images.
     defaultArgs:
