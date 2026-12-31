@@ -35,6 +35,47 @@
   function statusBadge(value) {
     return h("span",{className:"mi-status "+(value==="DECODE_OK"||value==="ARCHIVE_CRC_OK"?"mi-good":good.has(value)?"mi-neutral":"mi-review")},label(value));
   }
+  const duration=value=>{
+    if(value==null||!Number.isFinite(value))return "—";
+    const seconds=Math.max(0,Math.floor(value)), days=Math.floor(seconds/86400), hours=Math.floor(seconds/3600)%24,
+      mins=Math.floor(seconds/60)%60, secs=seconds%60;
+    return (days?days+"d ":"")+(hours||days?hours+"h ":"")+(mins||hours||days?mins+"m ":"")+(!days&&!hours?secs+"s":"").trimEnd();
+  };
+  const phases={inventory:"Discovering files",index:"Cross-checking Stash index",checking:"Checking files",
+    export:"Exporting reports",done:"Scan complete",incomplete:"Finished — incomplete coverage",interrupted:"Interrupted — resume to continue",legacy:"Previous scan"};
+  function ProgressPanel({snapshot,mode,error,onSwitch}) {
+    const state=snapshot?.scans?.[mode];
+    const other=mode==="full"?"quick":"full";
+    const otherActive=snapshot?.scans?.[other]?.active;
+    const processed=state?(state.checked??0)+(state.reused??0):0;
+    const known=state?.total!=null;
+    const percentage=known?(state.total===0?100:Math.min(100,100*processed/state.total)):null;
+    const legacy=state?.phase==="legacy";
+    const phase=legacy?(state.complete?"Scan complete (previous version)":"Incomplete checkpoint (previous version)"):phases[state?.phase];
+    return h("section",{className:"mi-progress-panel","aria-label":"Live scan progress"},
+      h("div",{className:"mi-progress-head"},h("h3",null,"Scan progress"),
+        h("span",{className:"mi-status "+(state?.active?"mi-good":"mi-neutral")},state?.active?(error?"Last known running":"Running"):state?.phase==="interrupted"?"Stopped":"Latest checkpoint"),
+        h("small",null,error?"Refresh failed — showing last known progress":snapshot?"Auto-refresh · 10 seconds":"Connecting…")),
+      error?h("p",{role:"alert",className:"mi-progress-error"},error):null,
+      otherActive?h("div",{className:"mi-other-scan"},h("span",null,(other==="quick"?"Quick readability":"Full integrity")+" scan is running."),btn("View running scan",()=>onSwitch(other))):null,
+      !state?h("p",null,snapshot?"No scan has been started for this mode.":"Waiting for progress…"):
+      h(React.Fragment,null,
+        h("div",{className:"mi-progress-phase"},h("strong",null,phase||"Unknown phase"),
+          percentage!==null?h("strong",null,percentage.toFixed(1)+"%"):null),
+        !legacy?h("progress",{className:"mi-scan-bar",max:100,...(percentage!==null?{value:percentage}:state.active?{}:{value:0}),"aria-label":"Files processed"}):null,
+        h("div",{className:"mi-progress-stats"},
+          tile(known?"Total files":"Discovered",legacy?"—":num(state.total??state.discovered)),
+          tile("Processed",num(processed)),tile("Remaining",state.remaining==null?"—":num(state.remaining)),
+          tile("Newly checked",num(state.checked)),tile("Reused",num(state.reused)),
+          tile("Flagged",state.flagged==null?"—":num(state.flagged),state.flagged?"mi-warn-tile":""),
+          tile("Newly checked file size",bytes(state.checked_bytes)),tile("Reused file size",bytes(state.reused_bytes)),
+          tile("Elapsed",duration(state.elapsed)),tile("Est. remaining",duration(state.eta_seconds))),
+        state.phase==="index"?h("p",{className:"mi-current"}, "Cross-checked "+num(state.index_entries)+" "+(state.index_kind||"Stash")+" entries"):null,
+        state.current?h("div",{className:"mi-current"},h("small",null,state.phase==="inventory"?"Enumerating folder":state.active?"Current file":"Last recorded path"),
+          h("div",null,state.current),state.current_size!=null?h("small",null,bytes(state.current_size)+(state.current_started&&state.active?" · "+duration(snapshot.server_time-state.current_started)+" on this file":"")):null):null,
+        h("small",{className:"mi-progress-note"},legacy?"Detailed live progress is available from the next scan; existing results are unchanged.":
+          "Progress counts files, including reused results. Size is the logical size of completed files, not disk I/O. ETA is approximate and appears after 10 files and 30 seconds of checking.")));
+  }
   function Results() {
     const client=useApolloClient();
     const [mode,setMode]=useState("full");
@@ -50,6 +91,23 @@
     const [group,setGroup]=useState("");
     const [mutating,setMutating]=useState(false);
     const [actionError,setActionError]=useState("");
+    const [live,setLive]=useState(null);
+    const [liveError,setLiveError]=useState("");
+    useEffect(()=>{
+      let active=true, timer;
+      async function poll(){
+        try{
+          const response=await client.mutate({mutation:operation,variables:{args:{action:"progress"}},fetchPolicy:"no-cache"});
+          if(!active)return;
+          const value=response.data?.runPluginOperation;
+          if(!value?.scans||typeof value.server_time!=="number")throw new Error("Invalid progress response");
+          setLive(value);setLiveError("");
+        }catch(err){if(active)setLiveError(err.message||"Unable to load progress");}
+        finally{if(active)timer=setTimeout(poll,10000);}
+      }
+      poll();
+      return ()=>{active=false;clearTimeout(timer);};
+    },[client]);
     const toggleReview=async row=>{
       setMutating(true);setActionError("");
       try {
@@ -76,7 +134,8 @@
     const scan=data?.scan;
     const pageNow=data?.page ?? page;
     const pages=Math.max(1,Math.ceil((data?.matching??0)/(data?.page_size??50)));
-    const changeMode=e=>{setMode(e.target.value);setPage(1);setFilter("review");setGroup("");};
+    const switchMode=value=>{setMode(value);setPage(1);setFilter("review");setGroup("");};
+    const changeMode=e=>switchMode(e.target.value);
     const changeFilter=e=>{setFilter(e.target.value);setGroup("");setPage(1);};
     const applySearch=e=>{e.preventDefault();setSearch(draft.trim());setPage(1);};
     const controls=h("div",{className:"mi-controls"},
@@ -154,7 +213,7 @@
     }
     return h("section",{className:"mi-page"},
       h("h2",null,"Media Integrity Checker"),
-      controls,actionError?h("div",{role:"alert",className:"alert alert-danger"},actionError):null,content,
+      h(ProgressPanel,{snapshot:live,mode,error:liveError,onSwitch:switchMode}),controls,actionError?h("div",{role:"alert",className:"alert alert-danger"},actionError):null,content,
       h("p",{className:"mi-footnote"},"Latest checkpoint for each scan mode. Mark reviewed acknowledges a specific check; it does not repair media or change the recorded result. A new check can reopen a finding. Decoder errors need manual review; unindexed files and readable-only checks do not prove corruption."));
   }
   api.register.route(route,Results);

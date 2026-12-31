@@ -14,7 +14,7 @@ const React={
 };
 const api={React,libraries:{ReactRouterDOM:{Link:"Link",NavLink:"NavLink"},Apollo:{useApolloClient:()=>client,gql:parts=>parts.join("")}},
   register:{route:(p,r)=>{route=p;render=r;}},patch:{before:(name,fn)=>patches[name]=fn}};
-vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../plugins/mediaIntegrity/mediaIntegrity.js"),"utf8"),{window:{PluginApi:api},Intl,Date,console});
+vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../plugins/mediaIntegrity/mediaIntegrity.js"),"utf8"),{window:{PluginApi:api},Intl,Date,console,setTimeout:()=>1,clearTimeout:()=>{}});
 assert.equal(route,"/plugin/media-integrity");
 assert.ok(patches["MainNavBar.UtilityItems"]);
 assert.ok(patches.SettingsToolsSection);
@@ -32,7 +32,7 @@ function nodes(v,tag){
 }
 const base=["full","review","","",1,0,null,true,""];
 assert.match(flatten(tree(base)),/Loading checkpoint/);
-effects[0]();
+effects[1]();
 assert.equal(request.variables.args.action,"review");
 assert.equal(request.variables.args.mode,"full");
 assert.match(request.mutation,/runPluginOperation/);
@@ -58,4 +58,16 @@ assert.deepEqual(updates.pop(),[4,2]);
 view=tree(["full","unindexed","","",1,0,{scan:{...data.scan,index_complete:false,unindexed_media:null},rows:[],matching:0,page:1,page_size:50},false,""]);
 assert.match(flatten(view),/unindexed findings are not yet available/);
 assert.match(flatten(tree(["full","review","","",1,0,null,false,"Operation failed"])),/Operation failed/);
+const live={server_time:100,scans:{full:{phase:"checking",active:true,total:20,checked:5,reused:5,remaining:10,flagged:2,checked_bytes:1000,reused_bytes:2000,elapsed:50,eta_seconds:60,current:"/data/test.mp4",current_size:1000,current_started:90}}};
+view=tree([...base,"path","",false,"",live,""]);
+const progressNode=(function find(v){if(!v||typeof v!=="object")return null;if(Array.isArray(v))return v.map(find).find(Boolean);if(typeof v.tag==="function"&&v.tag.name==="ProgressPanel")return v;return find(v.children);})(view);
+assert.ok(progressNode);
+const progressView=progressNode.tag(progressNode.props);
+assert.match(flatten(progressView),/50.0%/);
+assert.match(flatten(progressView),/Checking files/);
+assert.match(flatten(progressView),/\/data\/test.mp4/);
+assert.equal(nodes(progressView,"progress")[0].props.value,50);
+const stopPolling=effects[0]();
+assert.equal(request.variables.args.action,"progress");
+stopPolling();
 console.log("PASS: review route, navigation patches, operation, empty/partial/error states, indexed link, pagination");

@@ -116,6 +116,58 @@ class ReviewResults(unittest.TestCase):
             acknowledge(row,True)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM records WHERE status='DECODE_REVIEW'").fetchone()[0],4)
 
+    def test_progress_read_only_and_lifecycle(self):
+        from unittest.mock import patch
+        def snapshot():
+            return plugin.main({"server_connection":{"Dir":str(self.config)},"args":{"action":"progress"}})
+        self.assertEqual(snapshot()["scans"],{})
+        self.assertFalse(self.directory.exists())
+        store=plugin.Store(str(self.directory))
+        self.addCleanup(store.close)
+        root=self.config/"media"
+        root.mkdir()
+        (root/"test.txt").write_bytes(b"hello")
+        class API:
+            def objects(self,kind,roots):
+                live=snapshot()["scans"]["quick"]
+                assert live["active"] and live["phase"]=="index"
+                assert live["total"] is None
+                return []
+        def inspect(*args):
+            live=snapshot()["scans"]["quick"]
+            self.assertTrue(live["active"])
+            self.assertEqual(live["phase"],"checking")
+            self.assertEqual(live["total"],1)
+            self.assertEqual(live["remaining"],1)
+            self.assertEqual(live["current"],str(root/"test.txt"))
+            self.assertEqual(live["current_size"],5)
+            return "READ_OK_UNVERIFIED",""
+        with patch.object(plugin,"inspect",side_effect=inspect):
+            plugin.scan(store,[str(root)],API(),"quick",None,None,2,0)
+        done=snapshot()["scans"]["quick"]
+        self.assertFalse(done["active"])
+        self.assertEqual(done["phase"],"done")
+        self.assertEqual(done["remaining"],0)
+        self.assertEqual(done["checked_bytes"],5)
+        self.assertEqual(done["checked"],1)
+        plugin.scan(store,[str(root)],API(),"quick",None,None,2,0)
+        reused=snapshot()["scans"]["quick"]
+        self.assertEqual(reused["reused"],1)
+        self.assertEqual(reused["reused_bytes"],5)
+        self.assertEqual(reused["checked_bytes"],0)
+        # Simulate an abrupt kill by leaving a nonterminal checkpoint with no scan lock.
+        store.db.execute("UPDATE scan_progress SET state=? WHERE mode='quick'",
+                         (json.dumps({**reused,"phase":"checking","finished":None}),))
+        store.db.commit()
+        interrupted=snapshot()["scans"]["quick"]
+        self.assertEqual(interrupted["phase"],"interrupted")
+        self.assertFalse(interrupted["active"])
+        # Legacy history is not presented as a live scan or given invented totals.
+        store.db.execute("DELETE FROM scan_progress")
+        store.db.commit()
+        self.assertEqual(snapshot()["scans"]["quick"]["phase"],"legacy")
+        self.assertIsNone(snapshot()["scans"]["quick"]["active"])
+
     def test_invalid_input(self):
         for kwargs in ({"mode":"bad"},{"filter":"bad"},{"page":0},{"page":True},{"search":"a"*257},{"sort":"bad"},{"group":"xyz"}):
             with self.subTest(kwargs=kwargs),self.assertRaises(ValueError):

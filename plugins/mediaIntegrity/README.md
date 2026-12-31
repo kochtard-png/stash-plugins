@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.3
+# Media Integrity Checker v0.1.4
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -54,7 +54,23 @@ The recorded status, CSV reports and optional tagging rules are unchanged.
 Acknowledging or reopening performs only a short SQLite write; no media,
 catalogue entries or tags are changed.
 
-Refresh manually while a scan is running. The view reads only committed SQLite
+### Live scan progress
+
+From v0.1.4, the Integrity page automatically polls a compact checkpoint every
+10 seconds. It displays discovery and Stash index phases before the total is
+known, then processed, newly checked, reused and remaining file counts,
+flagged results, current file and elapsed time. The byte counts represent the
+logical sizes of completed files, not actual disk I/O or verified byte counts.
+The file-count ETA starts after 10 completed files and 30 seconds of checking;
+mixed file sizes and reused results can make it inaccurate. The selected scan
+mode has its own progress; the page offers a shortcut if the other mode is
+running. A scan-specific OS lock distinguishes active and interrupted runs.
+Older scans have no detailed progress; their existing results remain intact.
+If upgrading while a scan is running, wait until that scan stops or finishes,
+then resume with the new version to populate the panel.
+
+Progress refresh does not reload the results table or discard expanded details.
+Refresh results manually when you want to see additional findings. The view reads only committed SQLite
 checkpoints in a short read-only transaction; it does not acquire the scan's
 exclusive lock, queue another Stash job, read media bytes, modify tags or delete
 anything. The UI labels incomplete scans (running or interrupted) and avoids
