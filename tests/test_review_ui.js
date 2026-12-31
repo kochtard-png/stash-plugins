@@ -5,7 +5,7 @@ const fs=require("node:fs");
 const vm=require("node:vm");
 const path=require("node:path");
 let route,render,patches={},values=[],updates=[],effects=[],index=0,request;
-const client={mutate:args=>{request=args;return Promise.resolve({data:{runPluginOperation:args.variables.args.action==="set_review"?{acknowledged:args.variables.args.acknowledged}:{rows:[],matching:0}}});}};
+const client={mutate:args=>{request=args;return Promise.resolve({data:{runPluginTask:"42",runPluginOperation:args.variables.args.action==="set_review"?{acknowledged:args.variables.args.acknowledged}:{rows:[],matching:0}}});}};
 const React={
   Fragment:"fragment",
   createElement:(tag,props,...children)=>({tag,props:props||{},children}),
@@ -77,4 +77,14 @@ assert.match(flatten(cachedView),/New files or changed Stash associations may be
 const stopPolling=effects[0]();
 assert.equal(request.variables.args.action,"progress");
 stopPolling();
+const submitView=tree([...base,"path","",false,"",null,"","resume_full","both"]);
+const queueButton=nodes(submitView,"button").find(b=>flatten(b)==="Queue check");
+assert.ok(queueButton);queueButton.props.onClick();
+assert.match(request.mutation,/runPluginTask/);
+assert.equal(request.variables.args.action,"resume_full");
+assert.equal(request.variables.args.gpu_mode,"both");
+const quickView=tree([...base,"path","",false,"",null,"","quick","both"]);
+const quickButton=nodes(quickView,"button").find(b=>flatten(b)==="Queue check");
+quickButton.props.onClick();
+assert.equal(request.variables.args.gpu_mode,"cpu");
 console.log("PASS: review route, navigation patches, operation, empty/partial/error states, indexed link, pagination");

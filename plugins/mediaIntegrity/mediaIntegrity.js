@@ -12,16 +12,28 @@
   const operation = gql`mutation IntegrityReview($args: Map) {
     runPluginOperation(plugin_id: "mediaIntegrity", args: $args)
   }`;
+  const queueTask = gql`mutation IntegritySubmit($args: Map, $description: String) {
+    runPluginTask(plugin_id: "mediaIntegrity", description: $description, args_map: $args)
+  }`;
+  const scanActions = [
+    ["full","Full integrity check"],["resume_full","Full — fast resume"],
+    ["resume_full_index","Full — reuse inventory, refresh index"],["resume_full_files","Full — refresh inventory, reuse index"],
+    ["retry","Retry flagged full files"],["fresh","Fresh full check"],
+    ["quick","Quick readability check"],["resume_quick","Quick — fast resume"],
+    ["resume_quick_index","Quick — reuse inventory, refresh index"],["resume_quick_files","Quick — refresh inventory, reuse index"],
+    ["reclassify_markers","Reclassify existing empty markers"]
+  ];
+  const gpuNames={intel:"Intel VAAPI",nvidia:"NVIDIA NVDEC",cpu:"CPU only",both:"Intel + NVIDIA"};
   const fmt = new Intl.NumberFormat();
   const labels = {
-    DECODE_OK:"Decoded successfully", ARCHIVE_CRC_OK:"Archive CRC passed",
+    DECODE_OK:"Decoded successfully — software", DECODE_OK_VAAPI:"Decoded successfully — Intel", DECODE_OK_CUDA:"Decoded successfully — NVIDIA", IGNORED_MARKER:"Ignored empty marker", ARCHIVE_CRC_OK:"Archive CRC passed",
     READ_OK_UNVERIFIED:"Readable, not decoded", ZERO_BYTES:"Empty file",
     UNREADABLE:"Unreadable", PROBE_REVIEW:"Probe error — review",
     DECODE_REVIEW:"Decode error — review", UNSUPPORTED_MEDIA:"Unsupported media",
     DECODE_TIMEOUT:"Decode timeout", CHANGED:"Changed during check",
     STAT_ERROR:"Filesystem error", MISSING:"Missing file", ARCHIVE_REVIEW:"Archive error — review"
   };
-  const good = new Set(["DECODE_OK","ARCHIVE_CRC_OK","READ_OK_UNVERIFIED"]);
+  const good = new Set(["DECODE_OK","DECODE_OK_VAAPI","DECODE_OK_CUDA","ARCHIVE_CRC_OK","READ_OK_UNVERIFIED","IGNORED_MARKER"]);
   const label = value => labels[value] || value;
   const num = value => fmt.format(value ?? 0);
   const bytes = value => value == null ? "—" : value < 1e3 ? value+" B"
@@ -90,6 +102,12 @@
           h("div",{className:"mi-progress-stats"},tile("Scenes",num(indexCounts.scene)),tile("Images",num(indexCounts.image)),tile("Total entries",num(index.processed)),
             tile("Index elapsed",duration(index.elapsed)),tile("Current type ETA",duration(index.eta_seconds))),
           h("small",{className:"mi-progress-note"},"Index progress counts Stash objects, not files. Indexed-only paths are checked after the physical pass.")):null,
+        state.gpu_requested?.length?h("div",{className:"mi-current"},
+          h("strong",null,"Video acceleration: "+(state.gpu_mode?.length?state.gpu_mode.map(g=>gpuNames[g]).join(" + "):"Software fallback")),
+          state.gpu_requested.filter(g=>!state.gpu_mode?.includes(g)).length?h("div",null,"Unavailable: "+state.gpu_requested.filter(g=>!state.gpu_mode?.includes(g)).map(g=>gpuNames[g]).join(", ")):null,
+          h("div",null,"New successful decodes — Intel: "+num(state.decoder_counts?.intel)+" · NVIDIA: "+num(state.decoder_counts?.nvidia)+" · Software: "+num(state.decoder_counts?.software)+" · Fallback attempts completed: "+num(state.decoder_counts?.fallback)),
+          ...Object.entries(state.gpu_active??{}).map(([gpu,job])=>h("div",{key:gpu},gpuNames[gpu]+": "+(state.active?"Checking ":"Last active ")+job.path)),
+          h("small",null,"Hardware-only passes are not strict software verification.")):null,
         state.phase==="index"&&!index?h("p",{className:"mi-current"}, "Cross-checked "+num(state.index_entries)+" "+(state.index_kind||"Stash")+" entries"):null,
         state.current?h("div",{className:"mi-current"},h("small",null,state.phase==="inventory"?"Enumerating folder":state.active?"Current file":"Last recorded path"),
           h("div",null,state.current),state.current_size!=null?h("small",null,bytes(state.current_size)+(state.current_started&&state.active?" · "+duration(snapshot.server_time-state.current_started)+" on this file":"")):null):null,
@@ -113,6 +131,26 @@
     const [actionError,setActionError]=useState("");
     const [live,setLive]=useState(null);
     const [liveError,setLiveError]=useState("");
+    const [scanAction,setScanAction]=useState("full");
+    const [gpuMode,setGpuMode]=useState("cpu");
+    const [submitting,setSubmitting]=useState(false);
+    const [submitMessage,setSubmitMessage]=useState("");
+    const [submitError,setSubmitError]=useState("");
+    const fullAction=scanAction!=="reclassify_markers"&&!scanAction.includes("quick");
+    const submitScan=async()=>{
+      setSubmitting(true);setSubmitMessage("");setSubmitError("");
+      try {
+        const actionName=scanActions.find(([a])=>a===scanAction)[1];
+        const gpu=fullAction?gpuMode:"cpu";
+        const description="Media Integrity Checker: "+actionName+(fullAction?" ("+gpuNames[gpu]+")":"");
+        const result=await client.mutate({mutation:queueTask,variables:{args:{action:scanAction,gpu_mode:gpu},description}});
+        const id=result.data?.runPluginTask;
+        if(id==null||id==="")throw new Error("Stash did not return a task ID");
+        setSubmitMessage("Queued in Stash (job "+id+").");
+        if(scanAction!=="reclassify_markers")switchMode(fullAction?"full":"quick");
+      }catch(err){setSubmitError(err.message||"Unable to queue check");}
+      finally{setSubmitting(false);}
+    };
     useEffect(()=>{
       let active=true, timer;
       async function poll(){
@@ -158,6 +196,17 @@
     const changeMode=e=>switchMode(e.target.value);
     const changeFilter=e=>{setFilter(e.target.value);setGroup("");setPage(1);};
     const applySearch=e=>{e.preventDefault();setSearch(draft.trim());setPage(1);};
+    const launch=h("section",{className:"mi-progress-panel mi-launch"},
+      h("h3",null,"Submit a check"),
+      h("div",{className:"mi-controls"},
+        h("label",null,"Task",h("select",{className:"form-control",value:scanAction,onChange:e=>{setScanAction(e.target.value);setSubmitMessage("");}},
+          scanActions.map(([value,title])=>h("option",{key:value,value},title)))),
+        h("label",null,"Video decoder for this run",h("select",{className:"form-control",value:fullAction?gpuMode:"cpu",disabled:!fullAction,onChange:e=>setGpuMode(e.target.value)},
+          Object.entries(gpuNames).map(([value,title])=>h("option",{key:value,value},title)))),
+        btn(submitting?"Submitting…":"Queue check",submitScan,submitting)),
+      h("small",null,fullAction?"Both GPUs: up to two video files in parallel. Software fallback is automatic; images/audio use software. Existing compatible results are reused unless a fresh check is selected.":"No GPU needed for this task."),
+      submitMessage?h("p",{role:"status"},submitMessage):null,
+      submitError?h("p",{role:"alert",className:"mi-progress-error"},submitError):null);
     const controls=h("div",{className:"mi-controls"},
       h("label",null,"Scan",h("select",{className:"form-control",value:mode,onChange:changeMode},
         h("option",{value:"full"},"Full integrity check"),h("option",{value:"quick"},"Quick readability check"))),
@@ -182,7 +231,7 @@
       const summary=h("div",{className:"mi-summary"},
         tile("Files recorded",num(scan.files)),tile("Bytes recorded",bytes(scan.size_bytes)),
         tile("Needs review",num(scan.pending_review??scan.flagged),(scan.pending_review??scan.flagged)?"mi-warn-tile":""),
-        tile("Reviewed",num(scan.reviewed)),tile("All flagged",num(scan.flagged)),
+        tile("Reviewed",num(scan.reviewed)),tile("All flagged",num(scan.flagged)),tile("Ignored markers",num(scan.counts?.IGNORED_MARKER)),
         tile("Unindexed media",scan.unindexed_media==null?"Unknown":num(scan.unindexed_media)),
         tile("Newly checked",num(scan.checked)),tile("Reused",num(scan.reused)));
       const heading=h("div",{className:"mi-run"},
@@ -235,7 +284,7 @@
     }
     return h("section",{className:"mi-page"},
       h("h2",null,"Media Integrity Checker"),
-      h(ProgressPanel,{snapshot:live,mode,error:liveError,onSwitch:switchMode}),controls,actionError?h("div",{role:"alert",className:"alert alert-danger"},actionError):null,content,
+      launch,h(ProgressPanel,{snapshot:live,mode,error:liveError,onSwitch:switchMode}),controls,actionError?h("div",{role:"alert",className:"alert alert-danger"},actionError):null,content,
       h("p",{className:"mi-footnote"},"Latest checkpoint for each scan mode. Mark reviewed acknowledges a specific check; it does not repair media or change the recorded result. A new check can reopen a finding. Decoder errors need manual review; unindexed files and readable-only checks do not prove corruption."));
   }
   api.register.route(route,Results);

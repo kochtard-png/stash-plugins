@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.6
+# Media Integrity Checker v0.1.7
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -25,7 +25,7 @@ In Settings → Plugins, configure **Scan roots** if the entire mounted director
 | Apply integrity review tags | Explicitly apply tags from a complete full scan to current indexed scenes and images. |
 | Export latest reports | Recreate reports from checkpointed full and quick results, including partial runs. |
 
-For a new installation, use Full integrity check. The database cross-check queries only indexed scenes and images matching the configured directory roots (v0.1.1 onward). The log separately reports matching indexed object counts and the physical file inventory. A large library may take days. One file is processed at a time, with two CPU decoding threads by default; GPU acceleration is not used. Cache identity uses file device, inode, length, mtime, ctime and validation rules version. This is not a hash baseline: use Fresh full integrity check for periodic disk revalidation even if timestamps are unchanged.
+For a new installation, use Full integrity check. The database cross-check queries only indexed scenes and images matching the configured directory roots (v0.1.1 onward). The log separately reports matching indexed object counts and the physical file inventory. A large library may take days. The native Stash task buttons default to software decoding with two CPU decoding threads per file. Use the Integrity page to select GPUs per submission. Cache identity uses file device, inode, length, mtime, ctime and validation rules version. This is not a hash baseline: use Fresh full integrity check for periodic disk revalidation even if timestamps are unchanged.
 
 Stop the task from Stash to interrupt it. Each finished file is committed to SQLite. Stash may kill the plugin abruptly, so a report may not be refreshed until Export latest reports or a resumed scan. The current in-progress file is not cached as completed. Do not run multiple copies at once; a lock protects the checkpoint.
 
@@ -66,8 +66,7 @@ local index worker then queries Stash while the existing single media worker
 checks the physical inventory. The two workers checkpoint independently in
 SQLite WAL mode; index writes are batched and no database write transaction
 is held during network requests or decoding. The index query omits unused
-tags. FFmpeg continues to run one file at a time with its existing child
-termination protection. After both passes, the scanner checks any additional
+tags. Software-only scans continue to use one decoder at a time with child termination protection; v0.1.7 can also use separate GPU workers. After both passes, the scanner checks any additional
 indexed-only paths (including missing files), without rechecking the physical
 paths. The results table suppresses unindexed findings until the index
 cross-check completes.
@@ -88,6 +87,46 @@ If the index completes independently, its snapshot is reusable even if media
 checking is interrupted. A failed index does not discard physical results,
 but indexed associations are treated as incomplete. The index worker and
 decoder are stopped when their parent task terminates on Linux.
+
+## Per-run hardware decoding and empty markers (v0.1.7)
+
+Use **Integrity → Submit a check** to queue any scan or resume mode with
+CPU only, Intel VAAPI, NVIDIA CUDA/NVDEC, or both. The selection is captured
+in the submitted task, not a global preference. Quick readability scans do
+not use GPUs. Existing Stash Settings → Tasks buttons still use software.
+The default devices are `/dev/dri/renderD128` for Intel and CUDA device
+index `0` for NVIDIA (not the DRM render node); override them in plugin
+settings if needed. The selected devices must actually be accessible to
+the Stash process with FFmpeg hardware acceleration support and drivers.
+An unavailable device is logged and the scan uses the other selected
+device or software. There is no automatic switch to an unselected GPU.
+
+Both mode allows up to one video worker per selected GPU, with the parent
+also handling non-video files and the separate Stash index worker. The
+parent alone commits media results. Hardware decoder failures, unsupported
+profiles or timeouts fall back to software; each attempt has the configured
+timeout. All bytes are still read, audio uses software, and video files
+with multiple video streams or attached pictures use software. Hardware
+frame download is required for an accelerated result and may itself limit
+throughput. An assigned device in progress is not a live utilization meter;
+software fallback may be running on that worker. Hardware-only passes
+(DECODE_OK_VAAPI / DECODE_OK_CUDA) are distinct from strict software passes,
+do not apply Passed tags or clear existing tags, and can be reused on later
+accelerated scans. CPU-only scans recheck hardware-only passes. Unchanged
+software passes are reusable in any mode. Fresh full scans ignore cached
+results. Hardware decoding may conceal corruption differently from software;
+use CPU-only verification for stricter review. No GPU is required.
+
+Empty files matching the **Ignored empty marker filenames** patterns
+(default `.nogallery;.nomedia;.DS_Store;Thumbs.db`) are classified as IGNORED_MARKER only if they are non-media regular
+files. Empty recognized media, missing and unreadable files remain flagged.
+Patterns are semicolon-separated basename globs, case-sensitive; do not
+use a broad pattern such as `*` unless intentional. A nonmatching pattern
+disables exceptions. Run **Reclassify empty marker files** (or the equivalent
+in Submit a check) to update existing empty-file findings and reports
+without enumerating or reading media. This job uses the normal Stash task
+queue and scan lock, so run it after any active integrity scan. It does
+not delete, change or acknowledge files. Existing inventories remain intact.
 
 ## Review results in Stash
 

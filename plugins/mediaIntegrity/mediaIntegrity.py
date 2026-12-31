@@ -5,6 +5,7 @@ import csv
 import ctypes
 import datetime as dt
 import fcntl
+import fnmatch
 import hashlib
 import http.client
 import json
@@ -29,7 +30,9 @@ VIDEOS = set("mkv mp4 m4v mov avi wmv asf mpg mpeg m2v m2ts mts ts vob webm flv 
 IMAGES = set("jpg jpeg jpe jfif png apng gif webp bmp dib tif tiff heic heif hif avif jxl jp2 j2k jpf jpx ico pcx tga ppm pgm pbm pnm pam dng cr2 cr3 nef arw raf orf rw2 sr2 pef raw psd xcf svg svgz exr hdr".split())
 AUDIO = set("mp3 m4a aac flac ogg opus wav wma aiff aif alac ac3 eac3 dts mka ape".split())
 ARCHIVES = {"zip", "cbz"}
-GOOD = {"DECODE_OK", "ARCHIVE_CRC_OK", "READ_OK_UNVERIFIED"}
+GPU_OK = {"DECODE_OK_VAAPI", "DECODE_OK_CUDA"}
+GOOD = {"DECODE_OK", "ARCHIVE_CRC_OK", "READ_OK_UNVERIFIED", "IGNORED_MARKER"} | GPU_OK
+DEFAULT_MARKERS = ".nogallery;.nomedia;.DS_Store;Thumbs.db"
 FLAG = {"ZERO_BYTES", "UNREADABLE", "PROBE_REVIEW", "DECODE_REVIEW", "UNSUPPORTED_MEDIA",
         "DECODE_TIMEOUT", "CHANGED", "STAT_ERROR", "MISSING", "ARCHIVE_REVIEW"}
 # Only these exact tag names are managed by this plugin.
@@ -219,7 +222,35 @@ def unsupported(detail):
         "not yet implemented","not currently supported","unknown decoder","not supported",
         "function not implemented","unsupported format","decoder (codec"))
 
-def media_check(path, kind, ffprobe, ffmpeg, threads, timeout):
+def marker_patterns(value=None):
+    value=DEFAULT_MARKERS if value is None else value
+    if not isinstance(value,str) or len(value)>4096:
+        raise ValueError("Invalid marker patterns")
+    return tuple(p.strip() for p in value.replace("\n",";").split(";") if p.strip())
+
+
+def ignored_marker(path, kind, size, patterns):
+    # Only empty non-media regular files, never a missing/unreadable or empty media file.
+    return kind=="other" and size==0 and any(fnmatch.fnmatchcase(os.path.basename(os.fsdecode(path)),p) for p in patterns)
+
+
+def gpu_input(gpu, devices):
+    method="vaapi" if gpu=="intel" else "cuda"
+    return ["-hwaccel",method,"-hwaccel_device",devices[gpu],"-hwaccel_output_format",method]
+
+
+def gpu_available(ffmpeg, gpu, device):
+    method="vaapi" if gpu=="intel" else "cuda"
+    try:
+        r=command([ffmpeg,"-nostdin","-hide_banner","-loglevel","error",
+            "-init_hw_device",f"{method}=integrity:{device}","-f","lavfi","-i","color=s=64x64",
+            "-frames:v","1","-f","null","-"],30)
+        return (r.returncode==0 and not r.stderr.strip(),errtext(r))
+    except (OSError,subprocess.TimeoutExpired) as exc:
+        return False,clean(exc)
+
+
+def media_check(path, kind, ffprobe, ffmpeg, threads, timeout, gpu=None, devices=None):
     # Keep probing and decoding local. No URL inputs or network protocols.
     try:
         probe = command([ffprobe,"-v","error","-protocol_whitelist","file,pipe",
@@ -242,36 +273,56 @@ def media_check(path, kind, ffprobe, ffmpeg, threads, timeout):
         return "PROBE_REVIEW","Expected media stream not found"
     if any(s.get("codec_type") in ("video","audio") and s.get("codec_name") in (None,"unknown") for s in streams):
         return "UNSUPPORTED_MEDIA","Unknown video/audio codec"
-    try:
-        result = command([ffmpeg,"-nostdin","-hide_banner","-loglevel","error","-xerror",
-            "-err_detect","explode","-protocol_whitelist","file,pipe","-threads",str(threads),
-            "-i",path,"-map","0:v?","-map","0:a?","-sn","-dn","-filter_threads","1",
-            "-filter_complex_threads","1","-max_error_rate","0","-nostats",
-            "-progress","pipe:1","-f","null","-"], timeout or None)
-    except subprocess.TimeoutExpired:
-        return "DECODE_TIMEOUT","Decode exceeded configured time limit"
-    if result.returncode or result.stderr.strip():
-        detail = errtext(result)
-        return ("UNSUPPORTED_MEDIA" if unsupported(detail) else "DECODE_REVIEW"), detail
-    lines = result.stdout.decode("utf-8","replace").splitlines()
-    def max_metric(key):
-        return max((int(v) for line in lines if line.startswith(key+"=")
-                    for v in [line.split("=",1)[1].strip()] if v.lstrip("-").isdigit()), default=0)
-    if expected == "video" and max_metric("frame") <= 0:
-        return "DECODE_REVIEW","No decoded video/image frames"
-    if expected == "audio" and max_metric("out_time_us") <= 0:
-        return "DECODE_REVIEW","No decoded audio duration"
-    try:
-        duration = float(info.get("format",{}).get("duration",0))
-        decoded = max_metric("out_time_us")/1e6
-        if kind in ("video","audio") and math.isfinite(duration) and duration > 0 and decoded > 0 and duration-decoded > max(5, duration*0.02):
-            return "DECODE_REVIEW",f"Decoded timestamp {decoded:.1f}s is shorter than reported duration {duration:.1f}s; verify timing/truncation"
-    except (TypeError,ValueError):
-        pass
-    return "DECODE_OK","All bytes read; FFmpeg decoded available video/audio/image streams"
+    # Check every audio/video stream. Multiple video streams or attached pictures
+    # use software because a single hardware-download filter cannot certify all streams.
+    videos=[v for v in streams if v.get("codec_type")=="video"]
+    eligible=kind=="video" and len(videos)==1 and not videos[0].get("disposition",{}).get("attached_pic",0)
+    def decode(accel=None):
+        hw=gpu_input(accel,devices) if accel else []
+        # hwdownload requires actual hardware frames; it fails rather than
+        # silently accepting a software decoder. Format negotiation can fail
+        # on unusual profiles, which are retried using the software path.
+        filters=["-vf","hwdownload,format=nv12|p010le|p016le|yuv420p|yuv444p|yuv444p16le"] if accel else []
+        try:
+            result=command([ffmpeg,"-nostdin","-hide_banner","-loglevel","error","-xerror",
+                "-err_detect","explode","-protocol_whitelist","file,pipe","-threads",str(threads),
+                *hw,"-i",path,"-map","0:v?","-map","0:a?","-sn","-dn",*filters,"-filter_threads","1",
+                "-filter_complex_threads","1","-max_error_rate","0","-nostats",
+                "-progress","pipe:1","-f","null","-"],timeout or None)
+        except subprocess.TimeoutExpired:
+            return "DECODE_TIMEOUT","Decode exceeded configured time limit"
+        if result.returncode or result.stderr.strip():
+            detail=errtext(result)
+            return ("UNSUPPORTED_MEDIA" if unsupported(detail) else "DECODE_REVIEW"),detail
+        lines=result.stdout.decode("utf-8","replace").splitlines()
+        def max_metric(key):
+            return max((int(v) for line in lines if line.startswith(key+"=")
+                        for v in [line.split("=",1)[1].strip()] if v.lstrip("-").isdigit()),default=0)
+        if expected=="video" and max_metric("frame")<=0:
+            return "DECODE_REVIEW","No decoded video/image frames"
+        if expected=="audio" and max_metric("out_time_us")<=0:
+            return "DECODE_REVIEW","No decoded audio duration"
+        try:
+            duration=float(info.get("format",{}).get("duration",0))
+            decoded=max_metric("out_time_us")/1e6
+            if kind in ("video","audio") and math.isfinite(duration) and duration>0 and decoded>0 and duration-decoded>max(5,duration*0.02):
+                return "DECODE_REVIEW",f"Decoded timestamp {decoded:.1f}s is shorter than reported duration {duration:.1f}s; verify timing/truncation"
+        except (TypeError,ValueError):
+            pass
+        return "DECODE_OK","All bytes read; FFmpeg decoded available video/audio/image streams"
+    if gpu and eligible:
+        status,detail=decode(gpu)
+        if status=="DECODE_OK":
+            return ("DECODE_OK_VAAPI" if gpu=="intel" else "DECODE_OK_CUDA"),detail+" using "+("Intel VAAPI" if gpu=="intel" else "NVIDIA CUDA/NVDEC")+" for video; not software-equivalent"
+        # GPU/driver/codec errors are not proof of damaged media.
+        cpu_status,cpu_detail=decode()
+        return cpu_status,cpu_detail+" | Software fallback from "+gpu+": "+clean(detail,500)
+    return decode()
 
-def inspect(path, st, kind, mode, ffprobe, ffmpeg, threads, timeout):
+def inspect(path, st, kind, mode, ffprobe, ffmpeg, threads, timeout, gpu=None, devices=None, patterns=None):
     if st.st_size == 0:
+        if ignored_marker(path,kind,st.st_size,marker_patterns() if patterns is None else patterns):
+            return "IGNORED_MARKER","Expected empty non-media marker; not content-validated"
         return "ZERO_BYTES","Empty regular file"
     total = 0
     try:
@@ -307,7 +358,7 @@ def inspect(path, st, kind, mode, ffprobe, ffmpeg, threads, timeout):
         except Exception as exc:
             return "ARCHIVE_REVIEW",clean(exc)
     try:
-        return media_check(path,kind,ffprobe,ffmpeg,threads,timeout)
+        return media_check(path,kind,ffprobe,ffmpeg,threads,timeout,gpu,devices)
     except OSError as exc:
         raise RuntimeError("Failed to launch media decoder: "+clean(exc)) from None
 
@@ -395,6 +446,7 @@ class Store:
             f"Files needing review: {sum(counts[s] for s in FLAG):,}",f"Video/image files not linked to an indexed scene or image: {unindexed:,}","",
             *[f"{k}: {v:,}" for k,v in sorted(counts.items())],"",
             "Decoder errors are candidates for review, not conclusive proof of damage.",
+            "Hardware-decoded passes are not equivalent to strict software verification. Empty ignored markers are not content-validated.",
             "Unsupported or unrecognised content may be only byte-read. ZIP CRC does not validate member images.",
             "Subtitles, metadata, RAW and multipart images are not fully content-validated.",
             "No checksum baseline: silent changes can remain undetected.",
@@ -748,18 +800,19 @@ def inventory_batches(db,mode,run,remaining_only=False,batch_size=500):
         yield from batch
 
 
-def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=None):
+def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=None,gpus=(),devices=None,patterns=None,requested=None):
     mode,skip_files,skip_index=RESUME_ACTIONS.get(action,("quick" if action=="quick" else "full",False,False))
     if parallel is None: parallel=isinstance(api,Stash)
     parallel=bool(parallel and not skip_index)
     # Separate from the global task lock, so export/tag tasks cannot look like scans.
     with open(os.path.join(store.directory,mode+"-progress.lock"),"a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        return scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files,skip_index,parallel)
+        return scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files,skip_index,parallel,gpus,devices,patterns,requested)
 
 
-def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files=False,skip_index=False,parallel=False):
+def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files=False,skip_index=False,parallel=False,gpus=(),devices=None,patterns=None,requested=None):
     db=store.db
+    patterns=marker_patterns() if patterns is None else patterns
     if skip_files or skip_index:
         prepare_resume(store,roots,mode,skip_files,skip_index)
     run=str(time.time_ns())
@@ -770,11 +823,13 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
     db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?,0,0,0,0,0,0)",
                (mode,run,json.dumps(roots),now()))
     telemetry=ScanProgress(db,mode,run)
-    telemetry.update(inventory_reused=skip_files,index_reused=skip_index,parallel_index=parallel)
+    telemetry.update(inventory_reused=skip_files,index_reused=skip_index,parallel_index=parallel,
+                     gpu_mode=list(gpus),gpu_requested=list(gpus if requested is None else requested),gpu_active={},decoder_counts={})
     db.commit()
     log("Scan roots: " + "; ".join(roots))
     progress(0)
     worker=None
+    pending={}
     try:
         skipped,errors,index_complete=inventory(store,roots,api,mode,run,telemetry,skip_files,skip_index,parallel)
         if parallel:
@@ -799,62 +854,112 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
         last=0
         resolved_roots=[(root,os.path.realpath(root)) for root in roots]
         progress_floor=0.05
-        def check_files(remaining_only=False):
+        counts=collections.Counter()
+        def publish():
+            active={gpu:{"path":display_path(job[1]),"started":job[3]} for gpu,job in pending.items()}
+            telemetry.update(gpu_active=active,decoder_counts=dict(counts))
+        def commit_result(raw,st,status,detail,reuse=False):
             nonlocal checked,reused,flagged,checked_bytes,reused_bytes,last
-            for i,(raw,) in enumerate(inventory_batches(db,mode,run,remaining_only),checked+reused+1):
+            if reuse:
+                store.mark_reused(mode,raw,run,commit=False);reused+=1;reused_bytes+=st.st_size
+            else:
+                if st:
+                    try:
+                        if signature(os.lstat(os.fsdecode(raw)))!=signature(st):
+                            status,detail="CHANGED","File changed during validation"
+                    except OSError:
+                        status,detail="CHANGED","File disappeared during validation"
+                store.put(mode,raw,st,status,detail,run,commit=False);checked+=1;checked_bytes+=st.st_size if st else 0
+                if status in GPU_OK:
+                    counts["intel" if status=="DECODE_OK_VAAPI" else "nvidia"]+=1
+                elif "Software fallback from " in detail:
+                    counts["fallback"]+=1
+                elif status=="DECODE_OK":
+                    counts["software"]+=1
+            if status in FLAG:
+                flagged+=1
+                if not reuse: log(f"{status}: {display_path(raw)} - {detail}","w")
+            db.execute("UPDATE runs SET checked=?,reused=? WHERE mode=?",(checked,reused,mode))
+            telemetry.checked(checked,reused,flagged,checked_bytes,reused_bytes)
+            publish()
+            db.commit()
+            t=time.monotonic()
+            i=checked+reused
+            if t-last>=3 or i==total:
+                progress(max(progress_floor,0.05+(0.85 if parallel and not telemetry.state.get("reconciling") else 0.94)*i/max(1,total)))
+                log(f"{i:,}/{total:,} | checked {checked:,} | resumed {reused:,} | review {flagged:,}")
+                last=t
+
+        def collect(gpu):
+            proc,raw,st,_=pending[gpu]
+            out,_=proc.communicate()
+            del pending[gpu]
+            if proc.returncode:
+                raise RuntimeError("Media worker exited unexpectedly; resume to retry unfinished files")
+            try:
+                status,detail=json.loads(out)
+            except (ValueError,TypeError):
+                raise RuntimeError("Invalid media worker result; resume to retry unfinished files") from None
+            commit_result(raw,st,status,detail)
+
+        def check_files(remaining_only=False):
+            for (raw,) in inventory_batches(db,mode,run,remaining_only):
+                for gpu in list(pending):
+                    if pending[gpu][0].poll() is not None:
+                        collect(gpu)
                 path=os.fsdecode(raw)
                 st=None
+                kind=classify(raw)
                 try:
-                    # Snapshots may outlive directory renames or symlink changes.
                     if not any(inside(path,root) and os.path.realpath(path)==os.path.join(real,os.path.relpath(path,root)) for root,real in resolved_roots):
                         status,detail="CHANGED","Path no longer resolves within its scan root without symlinks"
-                        st=None
                     else:
                         st=os.lstat(path)
-                    if st is None:
-                        pass
-                    elif not stat.S_ISREG(st.st_mode):
-                        # A file may have become a symlink since inventory. Do not follow.
+                    if st is not None and not stat.S_ISREG(st.st_mode):
                         status,detail="CHANGED","Not a regular file at check time"
                         st=None
-                    else:
-                        status=detail=None
                 except FileNotFoundError:
                     status,detail="MISSING","Indexed or inventoried path now missing"
                 except OSError as exc:
                     status,detail="STAT_ERROR",clean(exc)
-                if st:
-                    stamp=json.dumps([VERSION,*signature(st)])
-                    old=db.execute("SELECT stamp,status FROM records WHERE mode=? AND path=?",(mode,raw)).fetchone()
-                    reuse=old and old[0]==stamp and action!="fresh" and old[1] not in ("CHANGED","MISSING","STAT_ERROR") and (action!="retry" or old[1] in GOOD)
-                    if reuse:
-                        store.mark_reused(mode,raw,run,commit=False);reused+=1;reused_bytes+=st.st_size;status=old[1]
-                    else:
-                        if st.st_size>=500*1024**2:
-                            log(f"Checking {display_path(raw)} ({st.st_size/1e9:.2f} GB)")
-                        telemetry.update(current=display_path(raw),current_size=st.st_size,current_started=time.time())
-                        db.commit()
-                        status,detail=inspect(path,st,classify(raw),mode,ffprobe,ffmpeg,threads,timeout)
-                        try:
-                            if signature(os.lstat(path))!=signature(st):
-                                status,detail="CHANGED","File changed during validation"
-                        except OSError:
-                            status,detail="CHANGED","File disappeared during validation"
-                        store.put(mode,raw,st,status,detail,run,commit=False);checked+=1;checked_bytes+=st.st_size
+                if st is None:
+                    commit_result(raw,None,status,detail)
+                    continue
+                stamp=json.dumps([VERSION,*signature(st)])
+                old=db.execute("SELECT stamp,status FROM records WHERE mode=? AND path=?",(mode,raw)).fetchone()
+                marker=ignored_marker(path,kind,st.st_size,patterns)
+                reuse=old and old[0]==stamp and action!="fresh" and old[1] not in ("CHANGED","MISSING","STAT_ERROR") and (action!="retry" or old[1] in GOOD)
+                if reuse and ((old[1]=="IGNORED_MARKER")!=marker or (old[1] in GPU_OK and not gpus)):
+                    reuse=False
+                if reuse:
+                    commit_result(raw,st,old[1],"",True)
+                    continue
+                if st.st_size>=500*1024**2:
+                    log(f"Checking {display_path(raw)} ({st.st_size/1e9:.2f} GB)")
+                if mode=="full" and kind=="video" and st.st_size and gpus:
+                    # One independent worker per selected GPU. SQLite is only
+                    # accessed by the parent; child processes never share DB state.
+                    if len(pending)==len(gpus):
+                        while not any(job[0].poll() is not None for job in pending.values()):
+                            time.sleep(.1)
+                        collect(next(g for g,job in pending.items() if job[0].poll() is not None))
+                    gpu=next(g for g in gpus if g not in pending)
+                    args=[path,kind,mode,ffprobe,ffmpeg,threads,timeout,gpu,devices,list(patterns)]
+                    proc=subprocess.Popen([sys.executable,os.path.abspath(__file__),"--media-worker"],
+                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=None,preexec_fn=child_guard if LIBC else None)
+                    pending[gpu]=(proc,raw,st,time.time())
+                    proc.stdin.write(json.dumps({"args":args,"signature":signature(st)}).encode())
+                    proc.stdin.close();proc.stdin=None
+                    publish();db.commit()
                 else:
-                    store.put(mode,raw,None,status,detail,run,commit=False);checked+=1
-                if status in FLAG:
-                    flagged+=1
-                    if not st or not reuse:
-                        log(f"{status}: {display_path(raw)} - {detail}","w")
-                db.execute("UPDATE runs SET checked=?,reused=? WHERE mode=?",(checked,reused,mode))
-                telemetry.checked(checked,reused,flagged,checked_bytes,reused_bytes)
-                db.commit()
-                t=time.monotonic()
-                if t-last>=3 or i==total:
-                    progress(max(progress_floor,0.05+(0.85 if parallel and not remaining_only else 0.94)*i/max(1,total)))
-                    log(f"{i:,}/{total:,} | checked {checked:,} | resumed {reused:,} | review {flagged:,}")
-                    last=t
+                    telemetry.update(current=display_path(raw),current_size=st.st_size,current_started=time.time())
+                    db.commit()
+                    status,detail=inspect(path,st,kind,mode,ffprobe,ffmpeg,threads,timeout,None,None,patterns)
+                    commit_result(raw,st,status,detail)
+            while pending:
+                while not any(job[0].poll() is not None for job in pending.values()):
+                    time.sleep(.1)
+                collect(next(g for g,job in pending.items() if job[0].poll() is not None))
         check_files()
         if parallel:
             progress_floor=0.90 if total else 0.05
@@ -895,6 +1000,13 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
     except BaseException:
         # Keep partial checkpoints and distinguish stopped scans from live work.
         db.rollback()
+        for proc,*_ in pending.values():
+            if proc.poll() is None: proc.kill()
+            proc.wait()
+            if proc.stdout: proc.stdout.close()
+            if proc.stdin: proc.stdin.close()
+        pending.clear()
+        if "publish" in locals(): publish()
         stop_index_worker(worker)
         telemetry.update(phase="interrupted",finished=time.time())
         db.commit()
@@ -1158,10 +1270,42 @@ def review_results(directory, args):
         db.close()
 
 
+def reclassify_markers(store,patterns):
+    changed=0
+    for mode in ("quick","full"):
+        rows=store.db.execute("SELECT path,status FROM records WHERE mode=? AND kind='other' AND size=0 AND status IN ('ZERO_BYTES','IGNORED_MARKER')",(mode,)).fetchall()
+        for raw,status in rows:
+            target="IGNORED_MARKER" if ignored_marker(raw,"other",0,patterns) else "ZERO_BYTES"
+            if target!=status:
+                detail="Expected empty non-media marker; not content-validated" if target=="IGNORED_MARKER" else "Empty regular file"
+                store.db.execute("UPDATE records SET status=?,detail=? WHERE mode=? AND path=?",(target,detail,mode,raw))
+                changed+=1
+        store.db.commit()
+        # Refresh the saved flag count for completed/stopped checkpoints.
+        run=store.run_id(mode)
+        if run:
+            row=store.db.execute("SELECT state FROM scan_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+            if row:
+                state=json.loads(row[0])
+                state["flagged"]=store.db.execute("SELECT COUNT(*) FROM records WHERE mode=? AND seen=? AND status IN ("+",".join("?" for _ in FLAG)+")",(mode,run,*FLAG)).fetchone()[0]
+                store.db.execute("UPDATE scan_progress SET state=? WHERE mode=? AND run=?",(json.dumps(state),mode,run))
+                store.db.commit()
+            store.export(mode)
+    return {"reclassified":changed}
+
+
+def media_worker(payload):
+    path,kind,mode,ffprobe,ffmpeg,threads,timeout,gpu,devices,patterns=payload["args"]
+    st=os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or tuple(payload["signature"])!=signature(st):
+        return "CHANGED","File changed before worker started"
+    return inspect(path,st,kind,mode,ffprobe,ffmpeg,threads,timeout,gpu,devices,patterns)
+
+
 def main(payload):
     args=payload.get("args") or {}
     action=args.get("action","full")
-    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","progress"} | set(RESUME_ACTIONS):
+    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","progress","reclassify_markers"} | set(RESUME_ACTIONS):
         raise ValueError("Unknown task action")
     conn=payload["server_connection"]
     config_dir=conn.get("Dir") or "/config"
@@ -1178,6 +1322,9 @@ def main(payload):
     general,settings=api.config()
     store=Store(state_dir)
     try:
+        patterns=marker_patterns(settings.get("ignoreMarkers"))
+        if action=="reclassify_markers":
+            return reclassify_markers(store,patterns)
         if action=="export":
             return {"reports":[store.export(m) for m in ("full","quick")]}
         if action=="tags":
@@ -1193,7 +1340,20 @@ def main(payload):
         if RESUME_ACTIONS.get(action,("quick" if action=="quick" else "full",False,False))[0]!="quick":
             ffprobe=binary(general.get("ffprobePath"),"ffprobe")
             ffmpeg=binary(general.get("ffmpegPath"),"ffmpeg")
-        result=scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=not bool(settings.get("sequentialIndex",False)))
+        gpu_mode=args.get("gpu_mode","cpu")
+        if gpu_mode not in ("cpu","intel","nvidia","both"):
+            raise ValueError("Invalid decoder selection")
+        devices={"intel":str(settings.get("intelDevice") or "/dev/dri/renderD128"),
+                 "nvidia":str(settings.get("nvidiaDevice") or "0")}
+        requested=() if not ffmpeg or gpu_mode=="cpu" else ("intel","nvidia") if gpu_mode=="both" else (gpu_mode,)
+        gpus=[]
+        for gpu in requested:
+            ok,detail=gpu_available(ffmpeg,gpu,devices[gpu])
+            if ok:
+                gpus.append(gpu);log("Hardware decoder available: "+gpu)
+            else:
+                log("Selected GPU unavailable, using remaining selected devices or software: "+gpu+" — "+detail,"w")
+        result=scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=not bool(settings.get("sequentialIndex",False)),gpus=tuple(gpus),devices=devices,patterns=patterns,requested=requested)
         if action not in RESUME_ACTIONS and action!="quick" and settings.get("tagAfterScan") and result and result["complete"] and result["index_complete"]:
             result.update(apply_tags(store,api,bool(settings.get("tagPassed",False))))
         progress(1)
@@ -1206,6 +1366,15 @@ if __name__=="__main__":
     def interrupted(sig, frame):
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM,interrupted)
+    if sys.argv[1:]==["--media-worker"]:
+        try:
+            print(json.dumps(media_worker(json.load(sys.stdin)),ensure_ascii=True),flush=True)
+        except (FileNotFoundError,PermissionError) as exc:
+            print(json.dumps(["CHANGED",clean(exc)]),flush=True)
+        except BaseException as exc:
+            log("Media worker failed: "+clean(exc),"w")
+            sys.exit(1)
+        sys.exit(0)
     if sys.argv[1:]==["--index-worker"]:
         try:
             sys.exit(0 if index_worker_main(json.load(sys.stdin)) else 1)

@@ -64,3 +64,5 @@
 
 .mi-index-progress{border-top:1px solid rgba(150,160,170,.35);margin-top:.9rem;padding-top:.4rem}
 .mi-index-progress .mi-scan-bar{accent-color:#7398c8}
+
+.mi-launch h3{font-size:1.15rem;margin:0 0 .65rem}.mi-launch .mi-controls{margin-bottom:.5rem}.mi-launch>small{opacity:.8}.mi-launch>p{margin:.5rem 0 0}

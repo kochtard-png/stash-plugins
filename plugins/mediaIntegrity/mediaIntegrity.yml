@@ -1,6 +1,6 @@
 name: Media Integrity Checker
 description: Read and decode media files to find corruption with resumable history and optional Stash review tags.
-version: 0.1.6
+version: 0.1.7
 url: https://github.com/kochtard-png/stash-plugins
 settings:
   roots:
@@ -9,8 +9,20 @@ settings:
     type: STRING
   threads:
     displayName: Decoder threads
-    description: Software decoder threads per file (default 2). One file at a time.
+    description: Software decoder threads per file (default 2). Up to two GPU video workers plus the CPU media pass.
     type: NUMBER
+  intelDevice:
+    displayName: Intel VAAPI device
+    description: Default /dev/dri/renderD128. Choose acceleration when submitting a scan on the Integrity page.
+    type: STRING
+  nvidiaDevice:
+    displayName: NVIDIA CUDA device
+    description: Default 0 (CUDA device index, not DRM render node). Requires NVIDIA compute/video access in the container.
+    type: STRING
+  ignoreMarkers:
+    displayName: Ignored empty marker filenames
+    description: Semicolon-separated filename glob patterns. Default .nogallery;.nomedia;.DS_Store;Thumbs.db. Only empty non-media regular files are ignored. Use a nonmatching pattern to disable.
+    type: STRING
   timeoutHours:
     displayName: Decode timeout in hours
     description: Zero or blank means no timeout. Files exceeding the limit are flagged for review.
@@ -86,3 +98,7 @@ tasks:
     description: Regenerate CSV reports from the latest checkpoint including interrupted scans.
     defaultArgs:
       action: export
+  - name: Reclassify empty marker files
+    description: Update existing empty non-media marker findings and regenerate reports without reading media or enumerating folders.
+    defaultArgs:
+      action: reclassify_markers
