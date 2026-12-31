@@ -297,6 +297,27 @@ The recorded status, CSV reports and optional tagging rules are unchanged.
 Acknowledging or reopening performs only a short SQLite write; no media,
 catalogue entries or tags are changed.
 
+### Clickable results filters (v0.1.16)
+
+The Files recorded, Needs review, Reviewed, All flagged, Ignored markers and
+unindexed-media cards act as scope filters. Click an active scope again to
+return to All checked files. The Files recorded card also clears result-type
+selections. Unindexed filtering is disabled until applicable index coverage is
+complete. Bytes recorded, Newly checked and Reused remain informational
+totals; older saved checkpoints do not record exact per-file reuse membership.
+
+Result-type badges are independently toggleable: selecting multiple statuses
+matches any of them, intersected with the Show scope, path search and DVD
+folder. Clicking an active badge removes it; **Clear result types** removes
+all status restrictions. Counts on the cards and badges are the whole scan,
+not the current filtered page. The independent **Hide reviewed** checkbox
+also works with All checked files, All flagged or other scopes; Needs review
+and Priority review always hide acknowledged findings.
+
+Changing filters resets pagination and selected rows. Bulk all-matching
+review/reopen actions in the Needs review/Reviewed scopes use the same
+selected statuses and still require confirmation of the matching count.
+
 ### Open media for manual review (v0.1.15)
 
 Click **Open media** beside a flagged video or image. The dialog stays on the

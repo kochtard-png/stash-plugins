@@ -46,4 +46,28 @@ class BulkReview(unittest.TestCase):
         self.assertEqual(self.bulk(action="set_matching_reviews",search="folder",run="run",expected=40,acknowledged=False)["changed"],40)
         self.assertEqual(self.review()["matching"],65)
 
+    def test_status_toggles_and_hide_reviewed(self):
+        db=self.store.db
+        db.execute("UPDATE records SET status='DECODE_REVIEW' WHERE path IN (?,?)",(b"/data/folder/00.jpg",b"/data/folder/01.jpg"))
+        db.execute("UPDATE records SET status='READ_OK_UNVERIFIED' WHERE path=?",(b"/data/folder/02.jpg",))
+        db.commit()
+        self.assertEqual(self.review(filter="all",statuses=["DECODE_REVIEW","READ_OK_UNVERIFIED"])["matching"],3)
+        self.assertEqual(self.review(statuses=["DECODE_REVIEW","READ_OK_UNVERIFIED"])["matching"],2)
+        self.assertEqual(self.review(statuses=[])["matching"],64)
+        args=dict(action="set_matching_reviews",search="",run="run",acknowledged=True,statuses=["DECODE_REVIEW"])
+        with self.assertRaisesRegex(ValueError,"Matching findings changed"):
+            self.bulk(**args,expected=64)
+        self.assertEqual(self.bulk(**args,expected=2)["changed"],2)
+        self.assertEqual(self.review(filter="all",statuses=["DECODE_REVIEW"],hide_reviewed=True)["matching"],0)
+        self.assertEqual(self.review(filter="all",statuses=["DECODE_REVIEW"],hide_reviewed=False)["matching"],2)
+        self.assertEqual(self.review(filter="all",statuses=["DECODE_REVIEW","READ_OK_UNVERIFIED"],hide_reviewed=True)["matching"],1)
+        self.assertEqual(self.review(filter="reviewed",statuses=["DECODE_REVIEW"])["matching"],2)
+        self.assertEqual(self.review()["matching"],62)
+        self.assertEqual(self.review()["scan"]["flagged"],64)
+        with self.assertRaisesRegex(ValueError,"Invalid result status"):
+            self.review(statuses=["unknown"])
+        with self.assertRaisesRegex(ValueError,"Invalid hide-reviewed"):
+            self.review(hide_reviewed="true")
+        self.assertEqual(self.bulk(action="set_matching_reviews",search="",run="run",acknowledged=False,statuses=["DECODE_REVIEW"],expected=2)["changed"],2)
+
 if __name__=="__main__": unittest.main()

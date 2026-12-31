@@ -1797,6 +1797,13 @@ def set_review(directory,args):
     finally:
         db.close()
 
+def review_statuses(value):
+    """Optional OR-set of recognised statuses, intersected with the review scope."""
+    if not isinstance(value,list) or len(value)>len(GOOD|FLAG) or any(
+        not isinstance(item,str) or item not in GOOD|FLAG for item in value):
+        raise ValueError("Invalid result status filters")
+    return sorted(set(value))
+
 def bulk_review(directory,args):
     mode=args.get("mode")
     acknowledged=args.get("acknowledged")
@@ -1820,6 +1827,7 @@ def bulk_review(directory,args):
             keys[bytes.fromhex(key)]=token
     else:
         search=args.get("search","")
+        statuses=review_statuses(args.get("statuses",[]))
         expected=args.get("expected")
         run=args.get("run")
         if not isinstance(search,str) or len(search)>256 or type(expected) is not int or not 1<=expected<=10000 or not isinstance(run,str):
@@ -1845,6 +1853,9 @@ def bulk_review(directory,args):
             ack="EXISTS(SELECT 1 FROM review_ack a WHERE "+ACK_MATCH+")"
             sql="SELECT r.path,r.stamp,r.status,r.detail,r.checked FROM records r WHERE r.mode=? AND r.seen=? AND r.status IN ("+",".join("?" for _ in flags)+") AND "+("NOT " if acknowledged else "")+ack
             params=[mode,current,*flags]
+            if statuses:
+                sql+=" AND r.status IN ("+",".join("?" for _ in statuses)+")"
+                params.extend(statuses)
             if search:
                 sql+=" AND instr(lower(CAST(r.path AS TEXT)),lower(?))>0"
                 params.append(search)
@@ -1866,6 +1877,9 @@ def review_results(directory, args):
     """Read a bounded page of current checkpoints, even during a scan."""
     mode=args.get("mode","full")
     selection=args.get("filter","review")
+    statuses=review_statuses(args.get("statuses",[]))
+    hide_reviewed=args.get("hide_reviewed",False)
+    if type(hide_reviewed) is not bool: raise ValueError("Invalid hide-reviewed filter")
     search=args.get("search","")
     page=args.get("page",1)
     sort=args.get("sort","path")
@@ -1961,6 +1975,11 @@ def review_results(directory, args):
         elif selection!="all":
             where+=" AND r.status=?"
             params.append(selection)
+        if statuses:
+            where+=" AND r.status IN ("+",".join("?" for _ in statuses)+")"
+            params.extend(statuses)
+        if hide_reviewed:
+            where+=" AND NOT "+ack
         if group:
             where+=" AND "+dvd_sql+" AND dvd_group(r.path)=?"
             params.append(bytes.fromhex(group))

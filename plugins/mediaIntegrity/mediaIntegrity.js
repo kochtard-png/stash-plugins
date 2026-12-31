@@ -337,6 +337,8 @@
     const [intelBackend,setIntelBackend]=useState("vaapi");
     const [resident,setResident]=useState(false);
     const [viewer,setViewer]=useState(null);
+    const [statuses,setStatuses]=useState([]);
+    const [hideReviewed,setHideReviewed]=useState(false);
     const maintenance=scanAction==="reclassify_markers";
     const fullAction=!maintenance&&!scanAction.includes("quick");
     const reuse=scanAction!=="fresh"&&scanAction!=="retry";
@@ -406,8 +408,8 @@
     };
     useEffect(()=>{
       let active=true;
-      setLoading(true);setError("");setData(null);
-      client.mutate({mutation:operation,variables:{args:{action:"review",mode,filter,search,page,sort,group,page_size:pageSize}},
+      setLoading(true);setError("");
+      client.mutate({mutation:operation,variables:{args:{action:"review",mode,filter,statuses,hide_reviewed:hideReviewed,search,page,sort,group,page_size:pageSize}},
         fetchPolicy:"no-cache"}).then(result=>{
         if(!active)return;
         const value=result.data?.runPluginOperation;
@@ -417,8 +419,8 @@
       }).catch(err=>{if(active)setError(err.message||"Unable to load results");})
         .finally(()=>{if(active)setLoading(false);});
       return ()=>{active=false;};
-    },[client,mode,filter,search,page,refresh,sort,group,pageSize]);
-    useEffect(()=>{setSelected([]);setBulkConfirm(null);setBulkMessage("");},[mode,filter,search,group]);
+    },[client,mode,filter,statuses,hideReviewed,search,page,refresh,sort,group,pageSize]);
+    useEffect(()=>{setSelected([]);setBulkConfirm(null);setBulkMessage("");},[mode,filter,statuses,hideReviewed,search,group]);
     const selectRows=(rows,checked)=>{
       const usable=rows.filter(r=>r.reviewable&&r.key&&r.token);
       setSelected(old=>{
@@ -432,7 +434,7 @@
       setMutating(true);setActionError("");setBulkMessage("");setBulkConfirm(null);
       let changed=0,stale=0;
       try {
-        const requests=allMatching?[{action:"set_matching_reviews",mode,acknowledged,search,expected:confirmation?.count,run:confirmation?.run}]:
+        const requests=allMatching?[{action:"set_matching_reviews",mode,acknowledged,search,statuses,expected:confirmation?.count,run:confirmation?.run}]:
           Array.from({length:Math.ceil(selected.length/250)},(_,i)=>({action:"set_reviews",mode,acknowledged,items:selected.slice(i*250,(i+1)*250)}));
         for(const args of requests){
           const response=await client.mutate({mutation:operation,variables:{args},fetchPolicy:"no-cache"});
@@ -444,12 +446,20 @@
       }catch(err){setActionError((changed?num(changed)+" already updated. ":"")+(err.message||"Bulk review failed"));}
       finally{setSelected([]);setRefresh(v=>v+1);setMutating(false);}
     };
-    const scan=data?.scan;
+    const scan=data?.mode&&data.mode!==mode?null:data?.scan;
     const pageNow=data?.page ?? page;
     const pages=Math.max(1,Math.ceil((data?.matching??0)/(data?.page_size??50)));
-    const switchMode=value=>{setMode(value);setPage(1);setFilter("review");setGroup("");};
+    const switchMode=value=>{setMode(value);setPage(1);setFilter("review");setGroup("");setStatuses([]);setHideReviewed(false);};
     const changeMode=e=>switchMode(e.target.value);
-    const changeFilter=e=>{setFilter(e.target.value);setGroup("");setPage(1);};
+    const chooseScope=value=>{setFilter(value);setGroup("");setPage(1);if(value==="reviewed")setHideReviewed(false);};
+    const toggleScope=value=>chooseScope(filter===value?"all":value);
+    const changeFilter=e=>{chooseScope(e.target.value);setStatuses([]);};
+    const toggleStatus=key=>{setStatuses(old=>old.includes(key)?old.filter(s=>s!==key):[...old,key]);setPage(1);};
+    const clearStatuses=()=>{setStatuses([]);setPage(1);};
+    const filterTile=(title,count,value,kind="",disabled=false)=>h("button",{
+      type:"button",className:"mi-tile mi-filter-tile "+kind+(filter===value?" selected":""),disabled,
+      "aria-pressed":filter===value,title:disabled?"Index coverage not complete":filter===value?"Remove this scope filter":"Show "+title.toLowerCase(),
+      onClick:()=>{toggleScope(value);if(value==="all"||value==="IGNORED_MARKER")clearStatuses();}},h("small",null,title),h("strong",null,count));
     const applySearch=e=>{e.preventDefault();setSearch(draft.trim());setPage(1);};
     const launch=h("section",{className:"mi-progress-panel mi-launch"},
       h("h3",null,"Start a check"),
@@ -507,26 +517,27 @@
         ].map(([value,title])=>h("option",{key:value,value},title)):null,h("option",{value:"flagged"},"All flagged"),h("option",{value:"reviewed"},"Reviewed"),
         h("option",{value:"dvd"},"DVD structure review"),h("option",{value:"timestamp"},"Timestamp diagnostics"),h("option",{value:"all"},"All checked files"),
         h("option",{value:"unindexed"},"Unindexed videos / images"),
-        Object.keys(labels).map(key=>h("option",{key,value:key},label(key))))),
+        h("option",{value:"IGNORED_MARKER"},"Ignored markers"))),
       h("label",null,"Sort by",h("select",{className:"form-control",value:sort,onChange:e=>{setSort(e.target.value);setPage(1);}},
         [["path","Path (A–Z)"],["path_desc","Path (Z–A)"],["severity","Severity"],["size","Largest first"],["checked","Recently checked"]].map(([value,title])=>h("option",{key:value,value},title)))),
       h("form",{className:"mi-search",onSubmit:applySearch},
         h("label",null,"Find path",h("input",{className:"form-control",value:draft,maxLength:256,placeholder:"Filename or folder",onChange:e=>setDraft(e.target.value)})),
         h("button",{type:"submit",className:"btn btn-secondary"},"Search"),
         (draft||search)?btn("Clear",()=>{setDraft("");setSearch("");setPage(1);}):null),
+      h("label",{className:"mi-hide-reviewed"},h("input",{type:"checkbox",checked:filter==="review"||filter==="priority"||hideReviewed,disabled:filter==="review"||filter==="priority"||filter==="reviewed",onChange:e=>{setHideReviewed(e.target.checked);setPage(1);}}),"Hide reviewed"),
       btn(loading?"Loading…":"Refresh results",()=>setRefresh(v=>v+1),loading));
     let content=null;
-    if(loading) content=h("p",{role:"status",className:"mi-message"},"Loading checkpoint…");
+    if(loading&&!scan) content=h("p",{role:"status",className:"mi-message"},"Loading checkpoint…");
     else if(error) content=h("div",{role:"alert",className:"alert alert-danger"},error);
     else if(!scan) content=h("p",{className:"mi-message"},"No results yet. Run the selected integrity-check task in Stash.");
     else {
       const indexedUnknown=!(scan.index_coverage??scan.index_complete);
       const resultScope=scan.index_mode??"full";
       const summary=h("div",{className:"mi-summary"},
-        tile("Files recorded",num(scan.files)),tile("Bytes recorded",bytes(scan.size_bytes)),
-        tile("Needs review",num(scan.pending_review??scan.flagged),(scan.pending_review??scan.flagged)?"mi-warn-tile":""),
-        tile("Reviewed",num(scan.reviewed)),tile("All flagged",num(scan.flagged)),tile("Ignored markers",num(scan.counts?.IGNORED_MARKER)),
-        tile(resultScope==="archive"?"Media without Stash file record":"Unindexed media",scan.unindexed_media==null?"Unknown":num(scan.unindexed_media)),
+        filterTile("Files recorded",num(scan.files),"all"),tile("Bytes recorded",bytes(scan.size_bytes)),
+        filterTile("Needs review",num(scan.pending_review??scan.flagged),"review",(scan.pending_review??scan.flagged)?"mi-warn-tile":""),
+        filterTile("Reviewed",num(scan.reviewed),"reviewed"),filterTile("All flagged",num(scan.flagged),"flagged"),filterTile("Ignored markers",num(scan.counts?.IGNORED_MARKER),"IGNORED_MARKER"),
+        filterTile(resultScope==="archive"?"Media without Stash file record":"Unindexed media",scan.unindexed_media==null?"Unknown":num(scan.unindexed_media),"unindexed","",indexedUnknown),
         tile("Newly checked",num(scan.checked)),tile("Reused",num(scan.reused)));
       const heading=h("div",{className:"mi-run"},
         h("span",{className:"mi-status "+(scan.complete?"mi-good":"mi-neutral")},scan.complete?"Scan complete":"Incomplete — live or interrupted"),
@@ -537,9 +548,13 @@
         h("div",{className:"mi-root"},h("strong",null,"Roots: "),scan.roots.join("; ")),
         scan.inventory_reused||scan.index_reused?h("div",{className:"mi-root"},h("strong",null,"Snapshot coverage: "),[
           scan.inventory_reused?"cached filesystem inventory":null,scan.index_reused?"cached Stash index":null].filter(Boolean).join("; "),". New files or changed links may be absent."):null);
-      const breakdown=h("div",{className:"mi-breakdown"},Object.entries(scan.counts).map(([key,count])=>
-        h("button",{type:"button",className:"mi-count "+(filter===key?"selected":""),key,
-          onClick:()=>{setFilter(key);setGroup("");setPage(1);}},statusBadge(key),h("strong",null,num(count)))));
+      const breakdown=h(React.Fragment,null,
+        h("div",{className:"mi-filter-caption"},h("small",null,"Result types · toggle one or more within the selected Show scope. Counts are scan totals."),
+          statuses.length?btn("Clear result types ("+statuses.length+")",clearStatuses):null),
+        h("div",{className:"mi-breakdown"},Object.entries(scan.counts).map(([key,count])=>
+          h("button",{type:"button",className:"mi-count "+(statuses.includes(key)?"selected":""),key,"aria-pressed":statuses.includes(key),
+            title:statuses.includes(key)?"Remove result type filter":"Include this result type",onClick:()=>toggleStatus(key)},
+            statusBadge(key),h("strong",null,num(count))))));
       const secondPanel=mode==="full"&&scan.tolerant_counts?h("div",{className:"mi-groups"},
         h("div",{className:"mi-run"},h("strong",null,"Tolerant second pass (flagged videos)"),
           btn(submitting?"Submitting…":"Queue second pass",submitSecondPass,submitting||scanRunning||!scan.complete||!scan.tolerant_counts.PENDING)),
@@ -550,7 +565,7 @@
           ["tolerant_complete","Tolerant decode completed",scan.tolerant_counts.COMPLETE],
           ["tolerant_failed","Second pass failed",scan.tolerant_counts.FAILED],
           ["tolerant_inconclusive","Inconclusive",scan.tolerant_counts.INCONCLUSIVE]
-        ].map(([value,title,count])=>h("button",{key:value,type:"button",className:"mi-count "+(filter===value?"selected":""),onClick:()=>{setFilter(value);setGroup("");setPage(1);}},title,h("strong",null,num(count))))),
+        ].map(([value,title,count])=>h("button",{key:value,type:"button",className:"mi-count "+(filter===value?"selected":""),"aria-pressed":filter===value,onClick:()=>toggleScope(value)},title,h("strong",null,num(count))))),
         h("p",{className:"mi-footnote"},"Priority review excludes completed tolerant decodes, but includes failed, inconclusive and pending findings as well as other unreviewed errors. A completed tolerant decode may still contain playback defects. Refresh results during or after the task.")):null;
       const groups=data.dvd_groups??[];
       const groupPanel=(groups.length||group)?h("div",{className:"mi-groups"},
@@ -611,8 +626,8 @@
               row.reviewed?h("span",{className:"mi-status mi-neutral"},"Reviewed"):null,
               ["video","image"].includes(row.kind)&&row.key&&row.token?btn("Open media",()=>setViewer({row,mode})):null,
               btn(row.reviewed?"Reopen":"Mark reviewed",()=>toggleReview(row),mutating,{title:row.reviewed?"Return finding to review queue":"Acknowledge this check without changing its result"})): "—")))))) :
-        h("p",{className:"mi-message"},filter==="unindexed"&&indexedUnknown?"Index coverage is skipped, incomplete or limited; unindexed findings are not available.":filter==="review"&&!search?"No unreviewed findings.":"No matching files.");
-      content=h(React.Fragment,null,heading,summary,breakdown,secondPanel,groupPanel,bulk,paging("top"),table,paging("bottom"));
+        h("p",{className:"mi-message"},filter==="unindexed"&&indexedUnknown?"Index coverage is skipped, incomplete or limited; unindexed findings are not available.":statuses.length?"No matching files for the selected result types and Show scope. Clear a filter or select All checked files.":filter==="review"&&!search?"No unreviewed findings.":"No matching files.");
+      content=h(React.Fragment,null,heading,summary,breakdown,secondPanel,groupPanel,loading?h("p",{role:"status",className:"mi-message"},"Updating results…"):h(React.Fragment,null,bulk,paging("top"),table,paging("bottom")));
     }
     return h("section",{className:"mi-page"},
       h("h2",null,"Media Integrity Checker"),

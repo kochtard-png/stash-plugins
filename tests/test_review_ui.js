@@ -9,7 +9,7 @@ const client={mutate:args=>{request=args;return Promise.resolve({data:{runPlugin
 const React={
   Fragment:"fragment",
   createElement:(tag,props,...children)=>({tag,props:props||{},children}),
-  useState:initial=>{const i=index++;return [i<values.length?values[i]:initial,value=>updates.push([i,value])];},
+  useState:initial=>{const i=index++;return [i in values?values[i]:initial,value=>updates.push([i,value])];},
   useEffect:fn=>effects.push(fn)
 };
 const api={React,libraries:{ReactRouterDOM:{Link:"Link",NavLink:"NavLink"},Apollo:{useApolloClient:()=>client,gql:parts=>parts.join("")}},
@@ -169,3 +169,38 @@ secondButton.props.onClick();
 assert.equal(request.variables.args.action,"tolerant_review");
 view=tree(["full","review","","",1,0,{...secondData,scan:{...secondData.scan,complete:false}},false,""]);
 assert.ok(nodes(view,"button").find(b=>flatten(b)==="Queue second pass").props.disabled);
+
+// Summary scope controls toggle, while status badges combine independently.
+const filterData={...data,scan:{...data.scan,counts:{DECODE_REVIEW:10,PROBE_REVIEW:20,READ_OK_UNVERIFIED:30}}};
+const filterState=["full","review","","",1,0,filterData,false,""];
+view=tree(filterState);
+const scopeButton=nodes(view,"button").find(b=>b.props.className?.includes("mi-filter-tile")&&flatten(b).includes("Needs review"));
+assert.equal(scopeButton.props["aria-pressed"],true);
+scopeButton.props.onClick();
+assert.ok(updates.some(x=>x[0]===1&&x[1]==="all"));
+view=tree(filterState);
+const statusButton=nodes(view,"button").find(b=>b.props.className?.includes("mi-count")&&flatten(b).includes("Decode error"));
+assert.equal(statusButton.props["aria-pressed"],false);
+statusButton.props.onClick();
+const statusUpdate=updates.find(x=>typeof x[1]==="function");
+assert.ok(statusUpdate);
+const statusIndex=statusUpdate[0];
+filterState[statusIndex]=statusUpdate[1]([]);
+view=tree(filterState);
+assert.equal(nodes(view,"button").find(b=>b.props.className?.includes("mi-count")&&flatten(b).includes("Decode error")).props["aria-pressed"],true);
+nodes(view,"button").find(b=>b.props.className?.includes("mi-count")&&flatten(b).includes("Probe error")).props.onClick();
+const nextStatuses=updates.find(x=>x[0]===statusIndex)[1](filterState[statusIndex]);
+assert.equal(nextStatuses.join(","),"DECODE_REVIEW,PROBE_REVIEW");
+filterState[statusIndex]=nextStatuses;
+view=tree(filterState);
+effects[1]();
+assert.equal(request.variables.args.filter,"review");
+assert.equal(request.variables.args.statuses.join(","),"DECODE_REVIEW,PROBE_REVIEW");
+nodes(view,"button").find(b=>b.props.className?.includes("mi-count")&&flatten(b).includes("Decode error")).props.onClick();
+assert.equal(updates.find(x=>x[0]===statusIndex)[1](nextStatuses).join(","),"PROBE_REVIEW");
+filterState[1]="all";view=tree(filterState);
+const hide=nodes(view,"label").find(n=>flatten(n)===" Hide reviewed"||flatten(n)==="Hide reviewed");
+assert.ok(hide);nodes(hide,"input")[0].props.onChange({target:{checked:true}});
+const hideIndex=updates.find(x=>x[1]===true)[0];filterState[hideIndex]=true;
+view=tree(filterState);effects[1]();assert.equal(request.variables.args.hide_reviewed,true);
+console.log("PASS: scope tile toggles, independent status multi-select, and hide-reviewed filter");
