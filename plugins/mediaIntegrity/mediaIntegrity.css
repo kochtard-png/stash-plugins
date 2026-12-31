@@ -116,3 +116,15 @@
 .mi-folder-name{display:flex;gap:.25rem;align-items:center;min-width:0}.mi-folder-expand,.mi-folder-filter{border:0;background:none;color:inherit;text-align:left;cursor:pointer;padding:.25rem}.mi-folder-expand,.mi-folder-expand-placeholder{width:1.5rem;flex-shrink:0;text-align:center}.mi-folder-filter{overflow-wrap:anywhere;min-width:0}.mi-folder-filter:hover{text-decoration:underline}
 .mi-folder-selected{background:rgba(115,152,200,.22);outline:1px solid #8cb8df}.mi-folder-flagged{color:#e6ae62;font-weight:600}.mi-folder-children{padding-left:1rem;border-left:1px solid rgba(150,160,170,.35)}.mi-folder-children .mi-folder-list{min-width:0}
 .mi-folder-pages,.mi-folder-active{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;padding:.5rem}.mi-folder-active{border:1px solid #7398c8;border-radius:.35rem;margin-bottom:.6rem}.mi-folder-active span{overflow-wrap:anywhere;flex:1}.mi-folder-row .btn,.mi-folder-pages .btn{font-size:.75rem;padding:.2rem .4rem}.mi-folder-loading{padding:.4rem .6rem}
+
+.mi-file-types{margin:.8rem 0}
+.mi-file-types h4{font-size:1rem;margin:0 0 .45rem}
+.mi-type-scroll{overflow-x:auto}
+.mi-type-table{width:100%;border-collapse:collapse;font-size:.86rem;font-variant-numeric:tabular-nums}
+.mi-type-table th,.mi-type-table td{padding:.4rem .55rem;text-align:right;white-space:nowrap;border-bottom:1px solid rgba(150,160,170,.22)}
+.mi-type-table th:first-child{text-align:left}
+.mi-type-table thead th{font-size:.78rem;opacity:.85;font-weight:500}
+.mi-type-table .mi-type-total{font-weight:700;background:rgba(145,160,180,.09)}
+.mi-type-table .mi-type-progress{min-width:125px;width:19%;text-align:left}
+.mi-type-progress progress{width:calc(100% - 3.5rem);height:.6rem;accent-color:#67a997;vertical-align:middle;margin-right:.4rem}
+.mi-type-progress small{display:inline-block;text-align:right;min-width:3rem}

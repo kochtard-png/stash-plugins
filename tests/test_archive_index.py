@@ -69,6 +69,33 @@ class ArchiveIndex(unittest.TestCase):
         self.assertIsNone(self.review()["scan"]["unindexed_media"])
         self.assertEqual(self.scan("resume_quick_index","archive")["files"],4)
         self.assertEqual(len(self.api.calls),3)
+    def test_file_type_progress_and_legacy_snapshot(self):
+        (self.root/"track.mp3").write_bytes(b"audio")
+        (self.root/"note.txt").write_bytes(b"other")
+        result=self.scan()
+        state=p.scan_progress_results(self.store.directory)["scans"]["quick"]
+        types=state["file_types"]
+        self.assertEqual({k:v["found"] for k,v in types.items()},{"video":1,"archive":2,"image":1,"audio":1,"other":1})
+        self.assertEqual(sum(v["processed"] for v in types.values()),result["files"])
+        self.assertEqual(sum(v["checked"] for v in types.values()),6)
+        self.assertEqual(sum(v["reused"] for v in types.values()),0)
+        self.scan("resume_quick")
+        state=p.scan_progress_results(self.store.directory)["scans"]["quick"]
+        types=state["file_types"]
+        self.assertEqual(types["archive"],{"found":2,"processed":2,"checked":1,"reused":1})
+        self.assertEqual(sum(v["reused"] for v in types.values()),5)
+        saved=self.store.db.execute("SELECT state FROM scan_progress WHERE mode='quick' AND run=?",(state["run"],)).fetchone()
+        old=json.loads(saved[0]);old.pop("file_types")
+        self.store.db.execute("UPDATE scan_progress SET state=? WHERE mode='quick' AND run=?",(json.dumps(old),state["run"]))
+        self.store.db.commit()
+        legacy=p.file_type_breakdown(self.store.directory,{"mode":"quick","run":state["run"]})
+        self.assertEqual({k:v["found"] for k,v in legacy["file_types"].items()},{k:v["found"] for k,v in types.items()})
+        self.assertEqual({k:v["processed"] for k,v in legacy["file_types"].items()},{k:v["processed"] for k,v in types.items()})
+        self.assertTrue(all(v["checked"] is None and v["reused"] is None for v in legacy["file_types"].values()))
+        self.assertTrue(legacy["total_known"])
+        with self.assertRaisesRegex(ValueError,"Scan changed"):
+            p.file_type_breakdown(self.store.directory,{"mode":"quick","run":"obsolete"})
+
     def test_server_filter_failure_not_complete(self):
         self.api.bad=True
         result=self.scan()

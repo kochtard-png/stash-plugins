@@ -214,7 +214,52 @@
       throughput,h("small",null,stats?num(stats.files)+" newly checked · "+bytes(stats.bytes):""),
       job.reason?h("details",{className:"mi-worker-reason"},h("summary",null,stage==="fallback"?"CPU fallback reason":"Decoder retry reason"),h("div",null,job.reason)):null);
   }
-  function ProgressPanel({snapshot,mode,error,onSwitch}) {
+  const fileKindNames={video:"Videos",archive:"Archives (ZIP / CBZ)",image:"Images",audio:"Audio",other:"Other files"};
+  function FileTypePanel({types,known,provisional,calculatedAt}) {
+    const fields=["found","processed","checked","reused"];
+    const sum=Object.fromEntries(fields.map(field=>[field,Object.values(types).some(row=>row[field]==null)?null:Object.values(types).reduce((n,row)=>n+row[field],0)]));
+    const count=value=>value==null?"—":num(value);
+    const row=(key,label,data,total=false)=>{
+      const remaining=data.found==null||data.processed==null?null:Math.max(0,data.found-data.processed);
+      const percent=data.found==null?null:data.found===0?(known?100:0):Math.min(100,100*data.processed/data.found);
+      return h("tr",{key,className:total?"mi-type-total":undefined},
+        h("th",{scope:"row"},label),...fields.map(field=>h("td",{key:field},count(data[field]))),
+        h("td",null,count(remaining)),
+        h("td",{className:"mi-type-progress"},percent==null?"—":h(React.Fragment,null,h("progress",{value:percent,max:100,"aria-label":label+" processed"}),h("small",null,percent.toFixed(1)+"%"))));
+    };
+    return h("div",{className:"mi-file-types"},
+      h("h4",null,"Files by type"),
+      h("div",{className:"mi-type-scroll"},
+        h("table",{className:"mi-type-table"},
+          h("thead",null,h("tr",null,["File type","Found","Processed","Newly checked","Reused","To do","Progress"].map((name,i)=>h("th",{key:i,scope:"col"},name)))),
+          h("tbody",null,...Object.entries(fileKindNames).map(([key,label])=>row(key,label,types[key]??{found:0,processed:0,checked:0,reused:0})),row("total","Total",sum,true)))),
+      h("small",{className:"mi-progress-note"},calculatedAt?"Saved checkpoint calculated "+new Date(calculatedAt).toLocaleString()+". Refresh to update. ":"",
+        !known?"Discovery still incomplete; found and to-do counts are provisional. ":provisional?"Physical inventory only; additional indexed paths may be added. ":"",
+        "Processed includes reused results and flagged files. ZIP/CBZ archives count once, not per member.",
+        sum.checked==null?" Older checkpoints do not distinguish newly checked from reused results per type.":""));
+  }
+  function LegacyFileTypes({client,mode,run,provisional}) {
+    const [data,setData]=useState(null);
+    const [loading,setLoading]=useState(false);
+    const [error,setError]=useState("");
+    const load=async()=>{
+      if(loading)return;
+      setLoading(true);setError("");
+      try{
+        const response=await client.mutate({mutation:operation,variables:{args:{action:"file_types",mode,run}},fetchPolicy:"no-cache"});
+        const result=response.data?.runPluginOperation;
+        if(!result||result.run!==run||!result.file_types)throw new Error("No compatible file-type checkpoint; refresh progress.");
+        setData(result);
+      }catch(err){setError(err.message||"Unable to calculate saved file totals");}
+      finally{setLoading(false);}
+    };
+    return h("div",{className:"mi-file-types"},
+      btn(loading?"Calculating file types…":data?"Refresh file-type totals":"Calculate file-type totals",load,loading),
+      !data?h("small",{className:"mi-progress-note"},"Older scan: calculate counts from its saved inventory once, without reading files."):null,
+      error?h("p",{role:"alert",className:"mi-progress-error"},error):null,
+      data?h(FileTypePanel,{types:data.file_types,known:data.total_known,provisional,calculatedAt:data.calculated_at}):null);
+  }
+  function ProgressPanel({snapshot,mode,error,onSwitch,client}) {
     const state=snapshot?.scans?.[mode];
     const other=mode==="full"?"quick":"full";
     const otherActive=snapshot?.scans?.[other]?.active||snapshot?.scans?.[other]?.index_progress?.active;
@@ -269,6 +314,7 @@
           tile("Flagged",state.flagged==null?"—":num(state.flagged),state.flagged?"mi-warn-tile":""),
           tile("Newly checked file size",bytes(state.checked_bytes)),tile("Reused file size",bytes(state.reused_bytes)),
           tile("Elapsed (scan)",duration(state.elapsed)),tile("Media elapsed",duration(state.media_elapsed)),tile("Media ETA",duration(state.eta_seconds))), 
+        state.file_types?h(FileTypePanel,{types:state.file_types,known,provisional}):state.run&&client?h(LegacyFileTypes,{key:mode+":"+state.run,client,mode,run:state.run,provisional}):null,
         processed>0&&state.checked===0?h("p",{className:"mi-progress-note"},"All "+num(state.reused)+" processed files used saved results. No newly completed media checks yet."):null,
         state.current&&!state.cpu_active?h("div",{className:"mi-current"},h("small",null,state.phase==="inventory"?"Enumerating folder":state.active?"Current media file":"Last recorded media path"),
           h("div",null,state.current),state.current_size!=null?h("small",null,bytes(state.current_size)+(state.current_started&&state.active?" · "+duration(snapshot.server_time-state.current_started)+" on this file":"")):null):null,
@@ -749,7 +795,7 @@
     return h("section",{className:"mi-page"},
       h("h2",null,"Media Integrity Checker"),
       viewer?h(ReviewViewer,{key:viewer.row.key,row:viewer.row,mode:viewer.mode,client,mutating,onClose:()=>setViewer(null),onReview:async()=>{await toggleReview(viewer.row,viewer.mode);setViewer(null);}}):null,
-      launch,h(ProgressPanel,{snapshot:live,mode,error:liveError,onSwitch:switchMode}),controls,folder?h("div",{className:"mi-folder-active"},h("strong",null,"Folder: "),h("span",null,folder.path),btn("Clear folder filter",clearFolder)):null,actionError?h("div",{role:"alert",className:"alert alert-danger"},actionError):null,content,
+      launch,h(ProgressPanel,{snapshot:live,mode,error:liveError,onSwitch:switchMode,client}),controls,folder?h("div",{className:"mi-folder-active"},h("strong",null,"Folder: "),h("span",null,folder.path),btn("Clear folder filter",clearFolder)):null,actionError?h("div",{role:"alert",className:"alert alert-danger"},actionError):null,content,
       h("p",{className:"mi-footnote"},"Latest checkpoint for each scan mode. Mark reviewed acknowledges a specific check; it does not repair media or change the recorded result. A new check can reopen a finding. Decoder errors need manual review; unindexed files and readable-only checks do not prove corruption."));
   }
   api.register.route(route,Results);

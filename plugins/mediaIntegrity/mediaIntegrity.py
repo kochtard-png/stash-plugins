@@ -768,6 +768,67 @@ def paths_of(obj,kind):
     return list(dict.fromkeys(os.path.normpath((f.get("zip_file") or {}).get("path") or f["path"])
                              for f in files if f.get("path")))
 
+FILE_KINDS=("video","archive","image","audio","other")
+
+def empty_file_types():
+    return {kind:dict(found=0,processed=0,checked=0,reused=0) for kind in FILE_KINDS}
+
+def path_kind_counts(db,query,params=()):
+    """Group a saved path set once, never on the live progress polling route."""
+    db.create_function("integrity_kind",1,classify,deterministic=True)
+    return dict(db.execute("SELECT integrity_kind(path),COUNT(*) FROM ("+query+") GROUP BY 1",params))
+
+def merge_index_inventory(db,mode,telemetry):
+    counts=path_kind_counts(db,"SELECT path FROM inventory_parts p WHERE mode=? AND source=1 AND NOT EXISTS(SELECT 1 FROM inventory i WHERE i.path=p.path)",(mode,))
+    db.execute("INSERT OR IGNORE INTO inventory SELECT path FROM inventory_parts WHERE mode=? AND source=1",(mode,))
+    for kind,count in counts.items(): telemetry.state["file_types"][kind]["found"]+=count
+
+def saved_file_types(db,mode,run,state,include_index=None):
+    """Reconstruct an older checkpoint or index-only plan without media I/O.
+    Older records don't distinguish new checks from reused results per type."""
+    rows=empty_file_types()
+    for kind,count in db.execute("SELECT kind,COUNT(*) FROM records WHERE mode=? AND seen=? GROUP BY kind",(mode,run)):
+        if kind in rows: rows[kind]["processed"]=count
+    old=state.get("file_types")
+    for kind,value in rows.items():
+        prior=(old or {}).get(kind,{})
+        if prior.get("processed")==value["processed"]:
+            value["checked"]=prior.get("checked")
+            value["reused"]=prior.get("reused")
+        else:
+            value["checked"]=value["reused"]=None
+    if include_index is None:
+        include_index=state.get("total") is not None and (not state.get("parallel_index") or state.get("reconciling"))
+        if state.get("index_mode")=="none": include_index=False
+    cache=db.execute("SELECT roots,legacy FROM inventory_cache WHERE mode=?",(mode,)).fetchone()
+    current=db.execute("SELECT roots FROM runs WHERE mode=? AND run=?",(mode,run)).fetchone()
+    if not cache or not current or json.loads(cache[0])!=json.loads(current[0]):
+        for value in rows.values(): value["found"]=None
+        return rows
+    # The union retains recorded paths from the current run even if an index-only
+    # refresh removed an association. Count each physical path once.
+    query="SELECT path FROM inventory_parts WHERE mode=?"+("" if include_index or cache[1] else " AND source=0")+" UNION SELECT path FROM records WHERE mode=? AND seen=?"
+    counts=path_kind_counts(db,query,(mode,mode,run))
+    for kind,value in rows.items(): value["found"]=counts.get(kind,0)
+    return rows
+
+def file_type_breakdown(directory,args):
+    """Explicit, read-only legacy snapshot query (never run every 10 seconds)."""
+    mode,run=args.get("mode"),args.get("run")
+    if mode not in ("full","quick") or not isinstance(run,str) or len(run)>100:
+        raise ValueError("Invalid scan selection")
+    db=sqlite3.connect((Path(directory)/"integrity.sqlite3").resolve().as_uri()+"?mode=ro",uri=True,timeout=5)
+    try:
+        db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
+        current=db.execute("SELECT run FROM runs WHERE mode=?",(mode,)).fetchone()
+        if not current or current[0]!=run: raise ValueError("Scan changed; refresh progress")
+        snapshot=db.execute("SELECT state FROM scan_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+        state=json.loads(snapshot[0]) if snapshot else {}
+        rows=state.get("file_types") or saved_file_types(db,mode,run,state)
+        return {"run":run,"file_types":rows,"calculated_at":now(),"total_known":state.get("total") is not None}
+    finally: db.close()
+
+
 class ScanProgress:
     """Small persistent progress snapshot; no additional media reads."""
     def __init__(self, db, mode, run):
@@ -776,7 +837,7 @@ class ScanProgress:
                           current_size=None, current_started=None, checked=0, reused=0, flagged=0,
                           checked_bytes=0, reused_bytes=0, index_entries=0,
                           index_kind=None, check_started=None, check_elapsed=0,
-                          started=time.time(), finished=None)
+                          started=time.time(), finished=None,file_types=empty_file_types())
         self.check_clock=None
 
     def update(self, **values):
@@ -967,7 +1028,9 @@ def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_in
     if skip_files:
         cached=db.execute("SELECT physical_at,skipped FROM inventory_cache WHERE mode=?",(mode,)).fetchone()
         skipped=cached[1]
-        files=db.execute("SELECT COUNT(*) FROM inventory_parts WHERE mode=? AND source=0",(mode,)).fetchone()[0]
+        counts=path_kind_counts(db,"SELECT path FROM inventory_parts WHERE mode=? AND source=0",(mode,))
+        files=sum(counts.values())
+        for kind,count in counts.items(): telemetry.state["file_types"][kind]["found"]=count
         telemetry.update(inventory_reused=True,inventory_at=cached[0],discovered=files,current=None)
         db.commit()
         log(f"Reusing filesystem inventory: {files:,} paths (snapshot {cached[0]})")
@@ -993,6 +1056,7 @@ def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_in
                         pass
                     cursor=db.execute("INSERT OR IGNORE INTO inventory_parts VALUES(?,?,0)",(mode,os.fsencode(path)))
                     files+=cursor.rowcount
+                    if cursor.rowcount: telemetry.state["file_types"][classify(path)]["found"]+=1
                     if cursor.rowcount and files%5000==0:
                         telemetry.update(discovered=files,current=display_path(directory))
                         db.commit();log(f"Enumerated {files:,} files")
@@ -1027,7 +1091,8 @@ def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_in
         telemetry.update(index_at=index_at)
         db.commit()
     if index_mode!="none" and (not parallel or skip_index):
-        db.execute("INSERT OR IGNORE INTO inventory SELECT path FROM inventory_parts WHERE mode=? AND source=1",(mode,))
+        merge_index_inventory(db,mode,telemetry)
+        telemetry.update(discovered=sum(v["found"] for v in telemetry.state["file_types"].values()))
         db.commit()
     return skipped,errors,index_complete
 
@@ -1190,10 +1255,12 @@ def index_only(store,api,mode,restart=False):
         scan_row=db.execute("SELECT state FROM scan_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
         if scan_row:
             scan_state=json.loads(scan_row[0])
-            if ok and pending and scan_state.get("phase")=="done":
-                scan_state["phase"]="incomplete"
-                scan_state["total"]=scan_state["checked"]+scan_state["reused"]+pending
+            if ok:
+                scan_state["file_types"]=saved_file_types(db,mode,run,scan_state,include_index=True)
+                scan_state["total"]=sum(v["found"] for v in scan_state["file_types"].values())
+                scan_state["discovered"]=scan_state["total"]
                 scan_state["reconciling"]=True
+                if pending and scan_state.get("phase")=="done": scan_state["phase"]="incomplete"
             scan_state["index_at"]=db.execute("SELECT index_at FROM inventory_cache WHERE mode=?",(mode,)).fetchone()[0]
             scan_state["index_reused"]=False
             db.execute("UPDATE scan_progress SET state=? WHERE mode=? AND run=?",(json.dumps(scan_state),mode,run))
@@ -1362,6 +1429,9 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                     counts["cpu_video" if slot=="cpu_video" else "archive_video" if slot=="archive" else "software"]+=1
                 elif status=="ARCHIVE_CRC_OK" and slot=="archive":
                     counts["archive_crc"]+=1
+            type_state=telemetry.state["file_types"][classify(raw)]
+            type_state["processed"]+=1
+            type_state["reused" if reuse else "checked"]+=1
             if status in FLAG:
                 flagged+=1
                 if not reuse: log(f"{status}: {display_path(raw)} - {detail}","w")
@@ -1547,7 +1617,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                     db.execute("INSERT OR REPLACE INTO index_progress VALUES(?,?,?)",(mode,run,json.dumps(meta)))
                 log("Stash index incomplete; processing any indexed paths already discovered","w")
             index_at=db.execute("SELECT index_at FROM inventory_cache WHERE mode=?",(mode,)).fetchone()[0]
-            db.execute("INSERT OR IGNORE INTO inventory SELECT path FROM inventory_parts WHERE mode=? AND source=1",(mode,))
+            merge_index_inventory(db,mode,telemetry)
             total=db.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
             telemetry.update(phase="checking",total=total,discovered=total,index_at=index_at,reconciling=True,check_elapsed_at=time.time(),check_elapsed=max(0,time.monotonic()-telemetry.check_clock))
             db.commit()
@@ -1570,6 +1640,10 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
             if proc.stdout: proc.stdout.close()
             if proc.stdin: proc.stdin.close()
         pending.clear()
+        saved_progress=db.execute("SELECT state FROM scan_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+        if saved_progress:
+            saved=json.loads(saved_progress[0])
+            if saved.get("file_types") is not None: telemetry.state["file_types"]=saved["file_types"]
         if "publish" in locals(): publish()
         stop_index_worker(worker)
         telemetry.update(phase="interrupted",finished=time.time())
@@ -2415,7 +2489,7 @@ def media_worker(payload):
 def main(payload):
     args=payload.get("args") or {}
     action=args.get("action","full")
-    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review","review_media","folders","archive_findings","resume_index_full","resume_index_quick","restart_index_full","restart_index_quick"} | set(RESUME_ACTIONS):
+    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review","review_media","folders","archive_findings","resume_index_full","resume_index_quick","restart_index_full","restart_index_quick","file_types"} | set(RESUME_ACTIONS):
         raise ValueError("Unknown task action")
     conn=payload["server_connection"]
     config_dir=conn.get("Dir") or "/config"
@@ -2424,6 +2498,8 @@ def main(payload):
         raise ValueError("Stash configuration directory must be absolute")
     if action=="progress":
         return scan_progress_results(state_dir)
+    if action=="file_types":
+        return file_type_breakdown(state_dir,args)
     if action=="review":
         return review_results(state_dir,args)
     if action=="folders":

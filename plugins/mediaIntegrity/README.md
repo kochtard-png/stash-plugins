@@ -543,3 +543,22 @@ fast resume to check those paths, including missing files, and any
 unfinished or changed physical files. Index completion alone does not
 imply all media files have been validated. Run index-only maintenance
 after the active media scan stops or completes.
+
+
+### File-type progress (v0.1.21)
+
+The media progress panel displays found, processed, newly checked, reused
+and to-do counts with a progress indicator for videos, ZIP/CBZ archives,
+images, audio, other files and the total. Each physical path is counted
+once; archive members are not counted individually. Processed includes
+flagged files and reused results. Counts are provisional until discovery
+finishes, and additional indexed-only paths are added at reconciliation.
+
+New scans maintain the breakdown in their ordinary checkpoints, so
+auto-refresh does not scan the inventory or media again. Older scans
+can use **Calculate file-type totals** (and Refresh file-type totals)
+to count their saved inventory and results on demand, without opening
+media or enumerating folders. Their per-type new-versus-reused split is
+not recoverable and is displayed as unknown. The calculation can take
+time for a very large inventory. Index-only refresh also updates found
+counts from the merged path set without modifying media results.

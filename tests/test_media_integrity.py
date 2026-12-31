@@ -150,6 +150,8 @@ class Check(unittest.TestCase):
         self.assertEqual(state["index_progress"]["phase"],"done")
         self.assertEqual(state["index_progress"]["processed"],7)
         self.assertEqual(state["checked"]+state["reused"],9)
+        self.assertEqual(sum(v["found"] for v in state["file_types"].values()),9)
+        self.assertEqual(sum(v["processed"] for v in state["file_types"].values()),9)
         self.observe_overlap=False
         self.fail_index=True
         output,logs=self.run_plugin("quick")

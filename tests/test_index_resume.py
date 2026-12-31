@@ -64,6 +64,9 @@ class IndexResume(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM links").fetchone()[0],1201)
         self.assertEqual(old,self.db.execute("SELECT * FROM records").fetchall())
         self.assertEqual(result["indexed_pending_media"],1200)
+        progress=p.scan_progress_results(self.store.directory)["scans"]["full"]
+        self.assertEqual(progress["file_types"]["image"],{"found":1201,"processed":1,"checked":None,"reused":None})
+        self.assertEqual(progress["remaining"],1200)
         self.assertFalse(result["complete"])
         self.assertTrue(self.meta()["resumed"])
         self.assertEqual(self.db.execute("SELECT completed,index_complete FROM runs").fetchone(),(0,1))
