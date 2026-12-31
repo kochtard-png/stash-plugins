@@ -297,6 +297,29 @@ The recorded status, CSV reports and optional tagging rules are unchanged.
 Acknowledging or reopening performs only a short SQLite write; no media,
 catalogue entries or tags are changed.
 
+### Open media for manual review (v0.1.15)
+
+Click **Open media** beside a flagged video or image. The dialog stays on the
+results page. It looks up the current exact path in Stash and uses the native
+original-media endpoint only if the matching scene/image has exactly one
+file. Multi-file objects are not assumed to have the selected file as their
+primary file. Video playback depends on browser codec support; **Open in
+Stash** opens the native player in another tab when available.
+
+Unindexed raster images up to 8 MiB can be read via the authenticated plugin
+operation, with format detection from the header (JPEG, PNG, WebP, GIF, BMP).
+The operation checks the current finding token, saved roots, file signature,
+regular-file type and rejects symlink descendants. It does not expose a new
+file-server route. Unsupported/large images or unindexed videos use the
+desktop fallback. A browser cannot reliably launch arbitrary desktop players;
+copy the path into your preferred application. Configure **Desktop path
+mappings** with semicolon-separated container=desktop prefixes, e.g.
+`/data=Z:/data;/pics=P:/pictures`. Longest matching prefix wins. Without
+mappings, the container path is shown instead.
+
+Opening media does not acknowledge a finding, modify media or add catalog
+records. **Mark reviewed** is an explicit separate action.
+
 ### Tolerant second pass (v0.1.14)
 
 After a complete full check, use **Queue second pass** in the results panel

@@ -1,11 +1,15 @@
 name: Media Integrity Checker
 description: Configure and start checks from the Integrity page. Native Stash scan tasks use CPU-only defaults.
-version: 0.1.14
+version: 0.1.15
 url: https://github.com/kochtard-png/stash-plugins
 settings:
   roots:
     displayName: Scan roots
     description: Semicolon-separated absolute paths inside Stash. Blank uses configured library roots. For whole mounted shares use /data;/pics.
+    type: STRING
+  desktopMappings:
+    displayName: Desktop path mappings
+    description: Optional semicolon-separated container path=desktop share mappings (e.g. /data=Z:/data). Used only to copy paths for desktop playback. No files are opened automatically.
     type: STRING
   threads:
     displayName: Decoder threads

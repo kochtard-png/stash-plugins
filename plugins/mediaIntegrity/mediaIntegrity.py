@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Stash external plugin entry point. No third-party Python packages required."""
+import base64
 import collections
 import csv
 import ctypes
@@ -11,6 +12,7 @@ import http.client
 import json
 import math
 import os
+import ntpath
 import re
 import selectors
 import shutil
@@ -1671,6 +1673,94 @@ def result_token(mode, raw, stamp, status, detail, checked):
     encoded=json.dumps([mode,raw.hex(),stamp,status,detail,checked],ensure_ascii=True,separators=(",",":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
+PREVIEW_LIMIT=8*1024*1024
+
+def desktop_path(path,setting):
+    """Optional user-configured container-to-desktop prefix map; never launch paths."""
+    candidates=[]
+    for entry in str(setting or "").replace("\n",";").split(";"):
+        source,sep,destination=entry.partition("=")
+        source=source.strip().rstrip("/") or "/"
+        destination=destination.strip()
+        if sep and source.startswith("/") and destination and inside(path,source):
+            candidates.append((source,destination))
+    if not candidates: return None
+    source,destination=max(candidates,key=lambda pair:len(pair[0]))
+    relative=os.path.relpath(path,source)
+    if destination.startswith("\\") or re.match(r"^[A-Za-z]:",destination):
+        return ntpath.join(destination,*relative.split("/"))
+    return os.path.join(destination,relative)
+
+def raster_mime(header):
+    if header.startswith(b"\x89PNG\r\n\x1a\n"): return "image/png"
+    if header.startswith(b"\xff\xd8\xff"): return "image/jpeg"
+    if header[:6] in (b"GIF87a",b"GIF89a"): return "image/gif"
+    if header[:4]==b"RIFF" and header[8:12]==b"WEBP": return "image/webp"
+    if header.startswith(b"BM"): return "image/bmp"
+    return None
+
+def review_media(directory,args,settings):
+    """Read only a current flagged file, with version and saved-root checks.
+    Never serve arbitrary paths or expose an HTTP filesystem endpoint."""
+    mode,key,token=args.get("mode"),args.get("key"),args.get("token")
+    include=args.get("include_image",False)
+    if mode not in ("full","quick") or type(include) is not bool:
+        raise ValueError("Invalid media review request")
+    if not isinstance(key,str) or not 2<=len(key)<=16384 or len(key)%2 or not re.fullmatch(r"[0-9a-f]+",key):
+        raise ValueError("Invalid file key")
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{64}",token):
+        raise ValueError("Invalid result token")
+    raw=bytes.fromhex(key)
+    db=sqlite3.connect((Path(directory)/"integrity.sqlite3").resolve().as_uri()+"?mode=ro",uri=True,timeout=5)
+    try:
+        row=db.execute("""SELECT r.stamp,r.status,r.detail,r.checked,r.kind,s.roots
+            FROM records r JOIN runs s ON s.mode=r.mode AND s.run=r.seen
+            WHERE r.mode=? AND r.path=?""",(mode,raw)).fetchone()
+    finally: db.close()
+    if not row or row[1] not in FLAG or row[4] not in ("video","image") or token!=result_token(mode,raw,*row[:4]):
+        raise ValueError("Finding has changed; refresh results before opening media")
+    path=os.fsdecode(raw)
+    result={"path":display_path(raw),"desktop_path":desktop_path(path,settings.get("desktopMappings")),"kind":row[4],"available":False}
+    roots=[r for r in json.loads(row[5]) if inside(path,r) and path!=r]
+    if not roots or not os.path.isabs(path) or os.path.normpath(path)!=path:
+        raise ValueError("File is outside the saved scan roots")
+    root=max(roots,key=len)
+    # Resolve the saved root itself, then open each descendant without following
+    # symlinks. O_NONBLOCK prevents a replaced FIFO from hanging the operation.
+    fd=None
+    try:
+        fd=os.open(os.path.realpath(root),os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        parts=os.path.relpath(path,root).split(os.sep)
+        for part in parts[:-1]:
+            child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+            os.close(fd);fd=child
+        child=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+        os.close(fd);fd=child
+        st=os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or json.dumps([VERSION,*signature(st)])!=row[0]:
+            result["message"]="File changed since this check; refresh the integrity result before reviewing."
+            return result
+        result["available"]=True
+        if include and row[4]=="image":
+            if st.st_size>PREVIEW_LIMIT:
+                result["message"]="Original image exceeds the 8 MiB preview limit. Use desktop fallback."
+            else:
+                with os.fdopen(os.dup(fd),"rb") as f:
+                    data=f.read(PREVIEW_LIMIT+1)
+                if len(data)!=st.st_size or signature(os.fstat(fd))!=signature(st):
+                    result.update(available=False,message="File changed during preview; recheck it first.")
+                else:
+                    mime=raster_mime(data[:16])
+                    if mime:
+                        result.update(mime=mime,base64=base64.b64encode(data).decode("ascii"))
+                    else: result["message"]="This image format cannot safely be previewed in the browser. Use desktop fallback."
+        return result
+    except OSError:
+        result["message"]="File unavailable or contains a symbolic link. Use the saved path to investigate."
+        return result
+    finally:
+        if fd is not None: os.close(fd)
+
 def set_review(directory,args):
     """Acknowledge/reopen exactly one current stored finding, never media or tags."""
     mode=args.get("mode")
@@ -1941,7 +2031,7 @@ def media_worker(payload):
 def main(payload):
     args=payload.get("args") or {}
     action=args.get("action","full")
-    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review"} | set(RESUME_ACTIONS):
+    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review","review_media"} | set(RESUME_ACTIONS):
         raise ValueError("Unknown task action")
     conn=payload["server_connection"]
     config_dir=conn.get("Dir") or "/config"
@@ -1958,6 +2048,8 @@ def main(payload):
         return bulk_review(state_dir,args)
     api=Stash(conn)
     general,settings=api.config()
+    if action=="review_media":
+        return review_media(state_dir,args,settings)
     store=Store(state_dir)
     try:
         patterns=marker_patterns(settings.get("ignoreMarkers"))

@@ -15,6 +15,114 @@
   const queueTask = gql`mutation IntegritySubmit($args: Map, $description: String) {
     runPluginTask(plugin_id: "mediaIntegrity", description: $description, args_map: $args)
   }`;
+  const mediaScene = gql`query IntegrityScene($path: String!) {
+    findScenes(scene_filter:{path:{value:$path,modifier:EQUALS}},filter:{per_page:20}) {
+      scenes { id files { path } paths { stream } }
+    }
+  }`;
+  const mediaImage = gql`query IntegrityImage($path: String!) {
+    findImages(image_filter:{path:{value:$path,modifier:EQUALS}},filter:{per_page:20}) {
+      images { id visual_files { ... on ImageFile { path } ... on VideoFile { path } } paths { image } }
+    }
+  }`;
+  function verifiedMedia(data,row,origin) {
+    const video=row.kind==="video";
+    const entries=video?data?.findScenes?.scenes:data?.findImages?.images;
+    for(const item of entries??[]){
+      const files=video?item.files:item.visual_files;
+      // Native Stash endpoints serve the primary file. A multi-file object
+      // is deliberately not auto-selected; we cannot prove which file is primary.
+      if(files?.length!==1||files[0]?.path!==row.path||!/^\d+$/.test(String(item.id)))continue;
+      const kind=video?"scene":"image", endpoint=video?"stream":"image";
+      const raw=item.paths?.[endpoint];
+      if(!raw)continue;
+      try{
+        const url=new URL(raw,origin);
+        if(url.origin!==origin||!url.pathname.endsWith("/"+kind+"/"+item.id+"/"+endpoint))continue;
+        return {src:url.href,objectPath:"/"+kind+"s/"+item.id,source:"Stash original file"};
+      }catch(_){}
+    }
+    return null;
+  }
+  function ReviewViewer({row,mode,client,onClose,onReview,mutating}) {
+    const [info,setInfo]=useState(null);
+    const [media,setMedia]=useState(null);
+    const [busy,setBusy]=useState(true);
+    const [message,setMessage]=useState("");
+    const [zoom,setZoom]=useState(false);
+    const [copyStatus,setCopyStatus]=useState("");
+    useEffect(()=>{
+      let active=true;
+      async function load(){
+        try{
+          const args={action:"review_media",mode,key:row.key,token:row.token,include_image:false};
+          const response=await client.mutate({mutation:operation,variables:{args},fetchPolicy:"no-cache"});
+          const details=response.data?.runPluginOperation;
+          if(!active)return;
+          if(!details)throw new Error("Media review is unavailable");
+          setInfo(details);
+          if(!details.available){setMessage(details.message||"File unavailable");return;}
+          let native=null;
+          try{
+            const response=await client.query({query:row.kind==="video"?mediaScene:mediaImage,variables:{path:row.path},fetchPolicy:"no-cache"});
+            native=verifiedMedia(response.data,row,window.location.origin);
+          }catch(_){}
+          if(!active)return;
+          if(native){setMedia(native);return;}
+          if(row.kind==="image"){
+            const response=await client.mutate({mutation:operation,variables:{args:{...args,include_image:true}},fetchPolicy:"no-cache"});
+            if(!active)return;
+            const original=response.data?.runPluginOperation;
+            if(original?.available&&["image/png","image/jpeg","image/gif","image/webp","image/bmp"].includes(original.mime)&&typeof original.base64==="string"){
+              setMedia({src:"data:"+original.mime+";base64,"+original.base64,source:"Original image — detected file format"});
+              return;
+            }
+            setMessage(original?.message||"No browser preview is available for this image.");
+          }else setMessage("No matching single-file Stash scene was found. Open the desktop path in your player.");
+        }catch(err){if(active)setMessage(err.message||"Unable to open media");}
+        finally{if(active)setBusy(false);}
+      }
+      load();
+      const close=e=>{if(e.key==="Escape"){e.preventDefault();onClose();}};
+      document.addEventListener("keydown",close);
+      return()=>{active=false;document.removeEventListener("keydown",close);};
+    },[client,mode,row.key,row.token]);
+    const originalImage=async()=>{
+      setBusy(true);setMessage("");
+      try{
+        const response=await client.mutate({mutation:operation,variables:{args:{action:"review_media",mode,key:row.key,token:row.token,include_image:true}},fetchPolicy:"no-cache"});
+        const original=response.data?.runPluginOperation;
+        if(original?.available&&["image/png","image/jpeg","image/gif","image/webp","image/bmp"].includes(original.mime)&&typeof original.base64==="string"){
+          setMedia({src:"data:"+original.mime+";base64,"+original.base64,source:"Original image — detected file format",objectPath:media?.objectPath});
+        }else setMessage(original?.message||"Original image preview unavailable.");
+      }catch(err){setMessage(err.message||"Original image preview failed.");}
+      finally{setBusy(false);}
+    };
+    const copy=async()=>{
+      const value=info?.desktop_path||row.path;
+      try{await navigator.clipboard.writeText(value);setCopyStatus("Copied.");}
+      catch(_){setCopyStatus("Select and copy the path below (Ctrl+C).");}
+    };
+    return h("div",{className:"mi-viewer-overlay",role:"presentation",onClick:e=>{if(e.target===e.currentTarget)onClose();}},
+      h("section",{className:"mi-viewer",role:"dialog","aria-modal":true,"aria-label":"Review media"},
+        h("header",{className:"mi-viewer-header"},h("h3",null,"Review media"),btn("Close",onClose,false,{autoFocus:true})),
+        h("div",{className:"mi-viewer-path"},row.path),
+        h("div",{className:"mi-viewer-status"},statusBadge(row.status),row.second_pass?secondBadge(row.second_pass.result):null),
+        busy?h("p",{role:"status"},"Locating original media…"):null,
+        message?h("p",{role:"status",className:"mi-progress-error"},message):null,
+        media?h("div",{className:"mi-viewer-media"+(zoom?" mi-viewer-zoom":"")},
+          row.kind==="video"?h("video",{src:media.src,controls:true,preload:"metadata",onError:()=>setMessage("Browser playback failed. Try the Stash player or desktop fallback.")}):
+          h("img",{src:media.src,alt:"Original image for manual integrity review",onError:()=>setMessage("Browser could not display this image. Try the desktop fallback.")})):null,
+        h("div",{className:"mi-viewer-tools"},
+          media?h("small",null,media.source):null,
+          media&&row.kind==="image"?btn(zoom?"Fit image":"Actual size",()=>setZoom(v=>!v)):null,
+          media?.objectPath&&row.kind==="image"&&!media.src.startsWith("data:")?btn("Try original image",originalImage,busy):null,
+          media?.objectPath?h("a",{href:media.objectPath,target:"_blank",rel:"noopener noreferrer",className:"btn btn-secondary"},"Open in Stash"):null,
+          btn(row.reviewed?"Reopen finding":"Mark reviewed",onReview,mutating)),
+        h("div",{className:"mi-viewer-fallback"},h("label",null,info?.desktop_path?"Desktop path":"Container path (map to your desktop share)",
+          h("input",{className:"form-control",readOnly:true,value:info?.desktop_path||row.path,onFocus:e=>e.target.select()})),
+          btn("Copy path",copy),copyStatus?h("small",{role:"status"},copyStatus):null)));
+  }
   const actionNames = {
     full:"Full — reuse previous results",fresh:"Full — recheck all files",retry:"Full — retry flagged files",
     quick:"Quick — reuse previous results",resume_full:"Full — resume saved inventory and index",
@@ -228,6 +336,7 @@
     const [archiveWorker,setArchiveWorker]=useState(false);
     const [intelBackend,setIntelBackend]=useState("vaapi");
     const [resident,setResident]=useState(false);
+    const [viewer,setViewer]=useState(null);
     const maintenance=scanAction==="reclassify_markers";
     const fullAction=!maintenance&&!scanAction.includes("quick");
     const reuse=scanAction!=="fresh"&&scanAction!=="retry";
@@ -286,10 +395,10 @@
       poll();
       return ()=>{active=false;clearTimeout(timer);};
     },[client]);
-    const toggleReview=async row=>{
+    const toggleReview=async (row,reviewMode=mode)=>{
       setMutating(true);setActionError("");
       try {
-        const response=await client.mutate({mutation:operation,variables:{args:{action:"set_review",mode,key:row.key,token:row.token,acknowledged:!row.reviewed}},fetchPolicy:"no-cache"});
+        const response=await client.mutate({mutation:operation,variables:{args:{action:"set_review",mode:reviewMode,key:row.key,token:row.token,acknowledged:!row.reviewed}},fetchPolicy:"no-cache"});
         if(response.data?.runPluginOperation?.acknowledged!==!row.reviewed) throw new Error("Acknowledgement not confirmed");
         setRefresh(v=>v+1);
       } catch(err) {setActionError(err.message||"Unable to save review");}
@@ -500,12 +609,14 @@
             h("td",{className:"mi-nowrap"},row.checked?new Date(row.checked).toLocaleString():"—"),
             h("td",{className:"mi-review-action"},row.reviewable?h(React.Fragment,null,
               row.reviewed?h("span",{className:"mi-status mi-neutral"},"Reviewed"):null,
+              ["video","image"].includes(row.kind)&&row.key&&row.token?btn("Open media",()=>setViewer({row,mode})):null,
               btn(row.reviewed?"Reopen":"Mark reviewed",()=>toggleReview(row),mutating,{title:row.reviewed?"Return finding to review queue":"Acknowledge this check without changing its result"})): "—")))))) :
         h("p",{className:"mi-message"},filter==="unindexed"&&indexedUnknown?"Index coverage is skipped, incomplete or limited; unindexed findings are not available.":filter==="review"&&!search?"No unreviewed findings.":"No matching files.");
       content=h(React.Fragment,null,heading,summary,breakdown,secondPanel,groupPanel,bulk,paging("top"),table,paging("bottom"));
     }
     return h("section",{className:"mi-page"},
       h("h2",null,"Media Integrity Checker"),
+      viewer?h(ReviewViewer,{key:viewer.row.key,row:viewer.row,mode:viewer.mode,client,mutating,onClose:()=>setViewer(null),onReview:async()=>{await toggleReview(viewer.row,viewer.mode);setViewer(null);}}):null,
       launch,h(ProgressPanel,{snapshot:live,mode,error:liveError,onSwitch:switchMode}),controls,actionError?h("div",{role:"alert",className:"alert alert-danger"},actionError):null,content,
       h("p",{className:"mi-footnote"},"Latest checkpoint for each scan mode. Mark reviewed acknowledges a specific check; it does not repair media or change the recorded result. A new check can reopen a finding. Decoder errors need manual review; unindexed files and readable-only checks do not prove corruption."));
   }
