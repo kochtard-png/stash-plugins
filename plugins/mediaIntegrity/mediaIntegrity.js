@@ -107,7 +107,7 @@
       h("section",{className:"mi-viewer",role:"dialog","aria-modal":true,"aria-label":"Review media"},
         h("header",{className:"mi-viewer-header"},h("h3",null,"Review media"),btn("Close",onClose,false,{autoFocus:true})),
         h("div",{className:"mi-viewer-path"},row.path),
-        h("div",{className:"mi-viewer-status"},statusBadge(row.status),row.second_pass?secondBadge(row.second_pass.result):null),
+        h("div",{className:"mi-viewer-status"},statusBadge(row.status),row.second_pass?secondBadge(row.second_pass.result,row.kind==="archive"):null),
         busy?h("p",{role:"status"},"Locating original media…"):null,
         message?h("p",{role:"status",className:"mi-progress-error"},message):null,
         media?h("div",{className:"mi-viewer-media"+(zoom?" mi-viewer-zoom":"")},
@@ -155,7 +155,8 @@
     STAT_ERROR:"Filesystem error", MISSING:"Missing file", ARCHIVE_REVIEW:"Archive error — review"
   };
   const secondLabels={COMPLETE:"Tolerant decode completed",FAILED:"Second pass failed",INCONCLUSIVE:"Second pass inconclusive"};
-  const secondBadge=result=>h("span",{className:"mi-status "+(result==="COMPLETE"?"mi-neutral":"mi-review")},secondLabels[result]||result);
+  const secondLabel=(result,archive=false)=>result==="COMPLETE"&&archive?"Archive CRC verified":secondLabels[result]||result;
+  const secondBadge=(result,archive=false)=>h("span",{className:"mi-status "+(result==="COMPLETE"?"mi-neutral":"mi-review")},secondLabel(result,archive));
   const good = new Set(["DECODE_OK","DECODE_OK_VAAPI","DECODE_OK_CUDA","DECODE_OK_QSV","ARCHIVE_CRC_OK","READ_OK_UNVERIFIED","IGNORED_MARKER"]);
   const label = value => labels[value] || value;
   const num = value => fmt.format(value ?? 0);
@@ -304,6 +305,44 @@
             tile("Index elapsed",duration(index.elapsed)),tile("Current type ETA",duration(index.eta_seconds))),
           h("small",{className:"mi-progress-note"},scope==="archive"?"Physical Stash file records only; ZIP member objects are excluded. File records do not imply a scene or image association.":"Index progress counts Stash objects, not files. Indexed-only paths are checked after the physical pass.")):null,
         state.phase==="index"&&!index?h("p",{className:"mi-current"}, "Cross-checked "+num(state.index_entries)+" "+(state.index_kind||"Stash")+" entries"):null));
+  }
+  function ArchiveMemberPage({client,row}) {
+    const [page,setPage]=useState(1);
+    const [data,setData]=useState(null);
+    const [error,setError]=useState("");
+    const [loading,setLoading]=useState(true);
+    useEffect(()=>{
+      let active=true;
+      setLoading(true);setError("");setData(null);
+      client.mutate({mutation:operation,variables:{args:{action:"archive_findings",key:row.key,token:row.token,page}},fetchPolicy:"no-cache"})
+        .then(response=>{
+          if(!active)return;
+          const result=response.data?.runPluginOperation;
+          if(!result||!Array.isArray(result.rows))throw new Error("Archive results changed; refresh results.");
+          setData(result);
+        }).catch(err=>{if(active)setError(err.message||"Unable to load member diagnostics");})
+        .finally(()=>{if(active)setLoading(false);});
+      return()=>{active=false;};
+    },[client,row.key,row.token,page]);
+    if(error)return h("p",{role:"alert"},error);
+    if(loading)return h("p",{role:"status"},"Loading member diagnostics…");
+    return h("div",null,
+      data?.rows?.map(member=>h("details",{key:member.index},
+        h("summary",null,"#"+num(member.index)+" · "+member.name+" · "+(member.result==="FAILED"?"Failed":"Unverified")),
+        h("pre",null,member.detail))),
+      data&&(page>1||data.has_more)?h("div",{className:"mi-folder-pages"},
+        btn("Previous members",()=>setPage(n=>Math.max(1,n-1)),page<=1),
+        h("small",null,"Page "+num(page)),
+        btn("Next members",()=>setPage(n=>n+1),!data.has_more)):null);
+  }
+  function ArchiveMemberFindings({client,row}) {
+    const [open,setOpen]=useState(false);
+    const stats=row.second_pass.archive;
+    return h("div",null,
+      h("p",null,"Members: "+(stats.total==null?"Unknown":num(stats.total))+" · CRC verified: "+num(stats.passed)+" · Failed: "+num(stats.failed)+" · Unverified: "+num(stats.unverified)),
+      stats.failed+stats.unverified>0?h(React.Fragment,null,
+        btn(open?"Hide member diagnostics":"Show member diagnostics",()=>setOpen(v=>!v),false,{"aria-expanded":open}),
+        open?h(ArchiveMemberPage,{client,row}):null):null);
   }
   function FolderList({client,mode,run,parent="",sort,selected,onSelect}) {
     const [page,setPage]=useState(1);
@@ -576,7 +615,7 @@
         h("option",{value:"full"},"Full integrity check"),h("option",{value:"quick"},"Quick readability check"))),
       h("label",null,"Show",h("select",{className:"form-control",value:filter,onChange:changeFilter},
         h("option",{value:"review"},"Needs review — all unreviewed"),mode==="full"?[
-          ["priority","Priority review"],["tolerant_pending","Second pass pending"],["tolerant_complete","Tolerant decode completed"],["tolerant_failed","Second pass failed"],["tolerant_inconclusive","Second pass inconclusive"]
+          ["priority","Priority review"],["tolerant_pending","Second pass pending"],["tolerant_complete","Second pass completed"],["tolerant_failed","Second pass failed"],["tolerant_inconclusive","Second pass inconclusive"]
         ].map(([value,title])=>h("option",{key:value,value},title)):null,h("option",{value:"flagged"},"All flagged"),h("option",{value:"reviewed"},"Reviewed"),
         h("option",{value:"dvd"},"DVD structure review"),h("option",{value:"timestamp"},"Timestamp diagnostics"),h("option",{value:"all"},"All checked files"),
         h("option",{value:"unindexed"},"Unindexed videos / images"),
@@ -619,17 +658,17 @@
             title:statuses.includes(key)?"Remove result type filter":"Include this result type",onClick:()=>toggleStatus(key)},
             statusBadge(key),h("strong",null,num(count))))));
       const secondPanel=mode==="full"&&scan.tolerant_counts?h("div",{className:"mi-groups"},
-        h("div",{className:"mi-run"},h("strong",null,"Tolerant second pass (flagged videos)"),
+        h("div",{className:"mi-run"},h("strong",null,"Second pass (flagged videos and archives)"),
           btn(submitting?"Submitting…":"Queue second pass",submitSecondPass,submitting||scanRunning||!scan.complete||!scan.tolerant_counts.PENDING)),
-        h("p",null,scan.complete?"Uses CPU decoding to check whether flagged videos produce output through their expected duration. Original findings and manual review status are retained.":"Available after the full scan completes."),
+        h("p",null,scan.complete?"Checks flagged videos with CPU error recovery and tests ZIP/CBZ members individually without first-pass size or member-count limits. Original findings and manual review status are retained.":"Available after the full scan completes."),
         h("div",{className:"mi-breakdown"},[
           ["priority","Priority review",scan.priority_review],
           ["tolerant_pending","Pending",scan.tolerant_counts.PENDING],
-          ["tolerant_complete","Tolerant decode completed",scan.tolerant_counts.COMPLETE],
+          ["tolerant_complete","Second pass completed",scan.tolerant_counts.COMPLETE],
           ["tolerant_failed","Second pass failed",scan.tolerant_counts.FAILED],
           ["tolerant_inconclusive","Inconclusive",scan.tolerant_counts.INCONCLUSIVE]
         ].map(([value,title,count])=>h("button",{key:value,type:"button",className:"mi-count "+(filter===value?"selected":""),"aria-pressed":filter===value,onClick:()=>toggleScope(value)},title,h("strong",null,num(count))))),
-        h("p",{className:"mi-footnote"},"Priority review excludes completed tolerant decodes, but includes failed, inconclusive and pending findings as well as other unreviewed errors. A completed tolerant decode may still contain playback defects. Refresh results during or after the task.")):null;
+        h("p",{className:"mi-footnote"},"Priority review excludes completed second-pass validations. Failed, inconclusive and pending findings remain. Tolerant video decodes may contain playback defects; archive CRC checks do not decode images. Large archives can take substantial time. Refresh results during or after the task.")):null;
       const groups=data.dvd_groups??[];
       const groupPanel=(groups.length||group)?h("div",{className:"mi-groups"},
         h("details",null,h("summary",null,num(scan.dvd_flagged)+" DVD findings in "+num(groups.length)+(data.dvd_groups_truncated?"+":"")+" VIDEO_TS folders"),
@@ -671,7 +710,7 @@
             h("td",null,row.reviewable?h("input",{type:"checkbox",checked:selectedKeys.has(row.key),disabled:mutating,"aria-label":"Select finding",onChange:e=>selectRows([row],e.target.checked)}):null),
             h("td",{className:"mi-path"},h("div",null,row.path),h("small",null,row.kind)),
             h("td",{className:"mi-nowrap"},bytes(row.size_bytes)),
-            h("td",null,statusBadge(row.status),row.second_pass?h("div",null,secondBadge(row.second_pass.result)):null),
+            h("td",null,statusBadge(row.status),row.second_pass?h("div",null,secondBadge(row.second_pass.result,row.kind==="archive")):null),
             h("td",{className:"mi-detail"},
               row.detail?h("details",null,h("summary",null,({
                 dvd_timestamp:"DVD · saved timestamp diagnostics only",
@@ -680,7 +719,7 @@
                 decode:"Decoder diagnostics"
               })[row.diagnostic]|| (row.detail.length>100?row.detail.slice(0,100)+"…":row.detail)),
               h("pre",null,row.detail)): "—",
-              row.second_pass?h("details",null,h("summary",null,"Second pass · "+secondLabels[row.second_pass.result]),h("pre",null,row.second_pass.detail),h("small",null,"Checked: "+new Date(row.second_pass.checked).toLocaleString())):null),
+              row.second_pass?h("details",null,h("summary",null,"Second pass · "+secondLabel(row.second_pass.result,row.kind==="archive")),h("pre",null,row.second_pass.detail),row.second_pass.archive?h(ArchiveMemberFindings,{key:row.token,client,row}):null,h("small",null,"Checked: "+new Date(row.second_pass.checked).toLocaleString())):null),
             h("td",null,row.links?.length?row.links.filter(link=>["scene","image","file"].includes(link.kind)&&/^\d+$/.test(String(link.id))).map((link,i)=>
               h("div",{key:i},link.kind==="file"?"Indexed file "+link.id:h(Link,{to:"/"+link.kind+"s/"+link.id},link.kind+" "+link.id)))
               : row.indexed==="yes"?"Indexed":row.indexed==="no"?"Not indexed":"Unknown"),

@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import time
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -1523,8 +1524,78 @@ TOLERANT_VERSION = 1
 TOLERANT_MATCH = ("r.mode='full' AND t.path=r.path AND t.stamp=r.stamp AND "
                   "t.strict_status=r.status AND t.strict_detail=r.detail AND t.strict_checked=r.checked "
                   "AND t.version="+str(TOLERANT_VERSION))
-TOLERANT_ELIGIBLE = ("r.mode='full' AND r.kind='video' AND "
-                     "r.status IN ('DECODE_REVIEW','PROBE_REVIEW','DECODE_TIMEOUT','UNSUPPORTED_MEDIA')")
+TOLERANT_ELIGIBLE = ("r.mode='full' AND ((r.kind='video' AND "
+                     "r.status IN ('DECODE_REVIEW','PROBE_REVIEW','DECODE_TIMEOUT','UNSUPPORTED_MEDIA')) OR "
+                     "(r.kind='archive' AND r.status IN ('ARCHIVE_REVIEW','UNSUPPORTED_MEDIA')))")
+ARCHIVE_PASS_STATS = """CREATE TABLE IF NOT EXISTS tolerant_archive_stats(
+    path BLOB PRIMARY KEY,total INTEGER,passed INTEGER NOT NULL,failed INTEGER NOT NULL,
+    unverified INTEGER NOT NULL,structural TEXT NOT NULL)"""
+ARCHIVE_PASS_MEMBERS = """CREATE TABLE IF NOT EXISTS tolerant_archive_members(
+    path BLOB NOT NULL,member_index INTEGER NOT NULL,name TEXT NOT NULL,result TEXT NOT NULL,
+    detail TEXT NOT NULL,PRIMARY KEY(path,member_index))"""
+
+def tolerant_archive(path,record_error=lambda *args:None,report=lambda *args:None):
+    """Second-pass ZIP CRC check, streamed per member, no size or count cap.
+    Directories are counted as members too. Nothing is extracted or rewritten.
+    Central-directory failure prevents listing members; do not guess salvageability."""
+    counts={"total":None,"passed":0,"failed":0,"unverified":0,"structural":""}
+    structural_status="INCONCLUSIVE"
+    try:
+        with zipfile.ZipFile(path) as archive:
+            entries=archive.infolist()
+            counts["total"]=len(entries)
+            last_report=time.monotonic()
+            for index,entry in enumerate(entries,1):
+                result="passed"
+                reason=""
+                try:
+                    if entry.flag_bits & 1:
+                        raise NotImplementedError("Encrypted member; not validated")
+                    size=0
+                    with archive.open(entry) as member:
+                        while True:
+                            data=member.read(BLOCK)
+                            if not data: break
+                            size+=len(data)
+                    if size!=entry.file_size:
+                        raise zipfile.BadZipFile(f"Expanded length {size} != declared {entry.file_size}")
+                    if size==0 and entry.CRC!=0:
+                        raise zipfile.BadZipFile("Invalid CRC-32 for empty member")
+                except (NotImplementedError,RuntimeError) as exc:
+                    result,reason="unverified",clean(exc,1000)
+                except MemoryError:
+                    raise
+                except Exception as exc:
+                    result,reason="failed",clean(exc,1000)
+                counts[result]+=1
+                if result!="passed":
+                    record_error(index,display_path(entry.filename),result.upper(),reason)
+                if time.monotonic()-last_report>=30:
+                    report(index,counts["total"],counts)
+                    last_report=time.monotonic()
+    except MemoryError:
+        raise
+    except (NotImplementedError,RuntimeError) as exc:
+        counts["structural"]="Unsupported archive: "+clean(exc,1000)
+    except zipfile.BadZipFile as exc:
+        structural_status="FAILED"
+        counts["structural"]="ZIP directory unreadable (damaged or wrong archive format): "+clean(exc,1000)
+    except OSError as exc:
+        counts["structural"]="Archive could not be read: "+clean(exc,1000)
+    except Exception as exc:
+        counts["structural"]="Archive validation could not finish: "+clean(exc,1000)
+    if counts["total"] is None or counts["structural"]:
+        # A non-ZIP extension mismatch or unreadable directory can prevent any
+        # reliable recovery estimate; preserve the original flag for review.
+        return structural_status,counts["structural"] or "Could not list members",counts
+    total=counts["total"]
+    fraction=100*counts["passed"]/total if total else 100.0
+    detail=(f"{counts['passed']:,}/{total:,} members CRC verified ({fraction:.2f}%); "
+            f"{counts['failed']:,} failed; {counts['unverified']:,} not validated. "
+            "CRC verification does not decode image contents.")
+    status="FAILED" if counts["failed"] else "INCONCLUSIVE" if counts["unverified"] else "COMPLETE"
+    return status,detail,counts
+
 
 def tolerant_decode(path,ffprobe,ffmpeg,threads,timeout):
     """Tolerant software decode of each video/audio stream independently.
@@ -1595,38 +1666,59 @@ def run_tolerant_review(store,ffprobe,ffmpeg,threads,timeout):
     run,roots,_=current
     roots=[(root,os.path.realpath(root)) for root in json.loads(roots)]
     db.execute(TOLERANT_TABLE)
+    db.execute(ARCHIVE_PASS_STATS)
+    db.execute(ARCHIVE_PASS_MEMBERS)
     db.commit()
     where="r.seen=? AND "+TOLERANT_ELIGIBLE+" AND NOT EXISTS(SELECT 1 FROM tolerant_checks t WHERE "+TOLERANT_MATCH+")"
     count=db.execute("SELECT COUNT(*) FROM records r WHERE "+where,(run,)).fetchone()[0]
-    log(f"Second pass: {count:,} original video findings without a current tolerant result")
+    log(f"Second pass: {count:,} original video/archive findings without a current second-pass result")
     progress(0)
     done=0
     counts=collections.Counter()
     last=None
     while True:
-        sql="SELECT r.path,r.stamp,r.status,r.detail,r.checked FROM records r WHERE "+where
+        sql="SELECT r.path,r.stamp,r.status,r.detail,r.checked,r.kind FROM records r WHERE "+where
         args=[run]
         if last is not None:
             sql+=" AND r.path>?"
             args.append(last)
         rows=db.execute(sql+" ORDER BY r.path LIMIT 100",args).fetchall()
         if not rows: break
-        for raw,stamp,status,detail,checked in rows:
+        for raw,stamp,status,detail,checked,kind in rows:
             last=raw
             path=os.fsdecode(raw)
             def unchanged():
                 try:
                     return any(inside(path,root) and os.path.realpath(path)==os.path.join(real,os.path.relpath(path,root)) for root,real in roots) and stat.S_ISREG((st:=os.lstat(path)).st_mode) and json.dumps([VERSION,*signature(st)])==stamp
                 except OSError: return False
-            if not unchanged():
-                result,reason="INCONCLUSIVE","File missing, changed or outside saved scan roots; run a new strict check"
-            else:
-                result,reason=tolerant_decode(path,ffprobe,ffmpeg,threads,timeout)
+            # Spool exceptions to disk while validating a large ZIP. Keep the
+            # database write transaction short and do not retain a huge list in RAM.
+            with tempfile.TemporaryFile(mode="w+t",encoding="utf-8",dir=store.directory) as failures:
+                stats=None
                 if not unchanged():
-                    result,reason="INCONCLUSIVE","File changed during second pass; run a new strict check"
-            db.execute("INSERT OR REPLACE INTO tolerant_checks VALUES(?,?,?,?,?,?,?,?,?)",
-                       (raw,stamp,status,detail,checked,TOLERANT_VERSION,result,reason,now()))
-            db.commit()
+                    result,reason="INCONCLUSIVE","File missing, changed or outside saved scan roots; run a new strict check"
+                elif kind=="archive":
+                    def record_error(*values):
+                        failures.write(json.dumps(values,ensure_ascii=True)+"\n")
+                    def report(index,total,counts):
+                        log(f"Archive second pass {index:,}/{total:,} members: {counts['passed']:,} verified, {counts['failed']:,} failed, {counts['unverified']:,} unverified — {display_path(raw)}")
+                    result,reason,stats=tolerant_archive(path,record_error,report)
+                else:
+                    result,reason=tolerant_decode(path,ffprobe,ffmpeg,threads,timeout)
+                if not unchanged():
+                    result,reason="INCONCLUSIVE","File missing or changed during second pass; run a new strict check"
+                    stats=None
+                db.execute("DELETE FROM tolerant_archive_members WHERE path=?",(raw,))
+                db.execute("DELETE FROM tolerant_archive_stats WHERE path=?",(raw,))
+                if stats is not None:
+                    db.execute("INSERT INTO tolerant_archive_stats VALUES(?,?,?,?,?,?)",
+                        (raw,stats["total"],stats["passed"],stats["failed"],stats["unverified"],stats["structural"]))
+                    failures.seek(0)
+                    db.executemany("INSERT INTO tolerant_archive_members VALUES(?,?,?,?,?)",
+                        ((raw,*json.loads(line)) for line in failures))
+                db.execute("INSERT OR REPLACE INTO tolerant_checks VALUES(?,?,?,?,?,?,?,?,?)",
+                           (raw,stamp,status,detail,checked,TOLERANT_VERSION,result,reason,now()))
+                db.commit()
             done+=1
             counts[result]+=1
             log(f"Second pass {done:,}/{count:,}: {result} — {display_path(raw)}")
@@ -1639,8 +1731,15 @@ def run_tolerant_review(store,ffprobe,ffmpeg,threads,timeout):
         for raw,status,result,detail,checked in db.execute("SELECT r.path,r.status,t.result,t.detail,t.checked FROM records r JOIN tolerant_checks t ON "+TOLERANT_MATCH+" WHERE r.seen=? ORDER BY r.path",(run,)):
             writer.writerow([display_path(raw),status,result,detail,checked])
     os.replace(filename+".tmp",filename)
+    archive_report=os.path.join(store.directory,"full-second-pass-archive-members.csv")
+    with open(archive_report+".tmp","w",encoding="utf-8",newline="") as f:
+        writer=csv.writer(f)
+        writer.writerow(["archive_path","member_index","member_name","result","detail"])
+        for raw,index,name,status,detail in db.execute("SELECT r.path,m.member_index,m.name,m.result,m.detail FROM records r JOIN tolerant_checks t ON "+TOLERANT_MATCH+" JOIN tolerant_archive_members m ON m.path=t.path WHERE r.seen=? ORDER BY r.path,m.member_index",(run,)):
+            writer.writerow([display_path(raw),index,name,status,detail])
+    os.replace(archive_report+".tmp",archive_report)
     progress(1)
-    return {"checked":done,"results":dict(counts),"report":filename}
+    return {"checked":done,"results":dict(counts),"report":filename,"archive_report":archive_report}
 
 SORTS = {
     "path":"r.path ASC",
@@ -1954,6 +2053,27 @@ def bulk_review(directory,args):
         db.close()
 
 
+def archive_findings(directory,args):
+    key,token,page=args.get("key"),args.get("token"),args.get("page",1)
+    if not isinstance(key,str) or not 2<=len(key)<=16384 or len(key)%2 or not re.fullmatch(r"[0-9a-f]+",key):
+        raise ValueError("Invalid archive key")
+    if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{64}",token) or type(page) is not int or not 1<=page<=1000000:
+        raise ValueError("Invalid archive findings request")
+    raw=bytes.fromhex(key)
+    db=sqlite3.connect((Path(directory)/"integrity.sqlite3").resolve().as_uri()+"?mode=ro",uri=True,timeout=5)
+    try:
+        db.execute("BEGIN")
+        tables={name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"tolerant_checks","tolerant_archive_members","tolerant_archive_stats"}<=tables:
+            raise ValueError("No archive second-pass results available")
+        finding=db.execute("SELECT r.stamp,r.status,r.detail,r.checked FROM records r JOIN runs s ON s.mode=r.mode AND s.run=r.seen JOIN tolerant_checks t ON "+TOLERANT_MATCH+" WHERE r.path=? AND r.kind='archive'",(raw,)).fetchone()
+        if not finding or token!=result_token("full",raw,*finding):
+            raise ValueError("Archive finding changed; refresh results first")
+        rows=db.execute("SELECT member_index,name,result,detail FROM tolerant_archive_members WHERE path=? ORDER BY member_index LIMIT 101 OFFSET ?",(raw,(page-1)*100)).fetchall()
+        return {"rows":[dict(zip(("index","name","result","detail"),row)) for row in rows[:100]],"page":page,"has_more":len(rows)>100}
+    finally:
+        db.close()
+
 def review_results(directory, args):
     """Read a bounded page of current checkpoints, even during a scan."""
     mode=args.get("mode","full")
@@ -2012,6 +2132,7 @@ def review_results(directory, args):
         flagged=sum(counts.get(status,0) for status in FLAG)
         reviewed=db.execute("SELECT COUNT(*) FROM records r WHERE "+base+" AND "+flag_sql+" AND "+ack,[*params,*flags]).fetchone()[0] if ack_exists else 0
         tol_exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tolerant_checks'").fetchone()
+        archive_stats_exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tolerant_archive_stats'").fetchone()
         tol="(SELECT t.result FROM tolerant_checks t WHERE "+TOLERANT_MATCH+")" if tol_exists and mode=="full" else "NULL"
         tol_counts={}
         completed_unreviewed=0
@@ -2085,9 +2206,13 @@ def review_results(directory, args):
             second=None
             if tol_exists and mode=="full":
                 second=db.execute("SELECT t.result,t.detail,t.checked FROM tolerant_checks t WHERE t.path=? AND t.stamp=? AND t.strict_status=? AND t.strict_detail=? AND t.strict_checked=? AND t.version=?", (raw,stamp,status,detail,checked,TOLERANT_VERSION)).fetchone()
+            second_info=dict(zip(("result","detail","checked"),second)) if second else None
+            if second_info and kind=="archive" and archive_stats_exists:
+                stats=db.execute("SELECT total,passed,failed,unverified,structural FROM tolerant_archive_stats WHERE path=?",(raw,)).fetchone()
+                if stats: second_info["archive"]=dict(zip(("total","passed","failed","unverified","structural"),stats))
             rows.append({"path":display_path(raw),"size_bytes":size,"kind":kind,
                          "status":status,"detail":detail,"checked":checked,
-                         "diagnostic":diagnostic(status,detail,raw),"second_pass":dict(zip(("result","detail","checked"),second)) if second else None,
+                         "diagnostic":diagnostic(status,detail,raw),"second_pass":second_info,
                          "dvd_group":display_path(folder) if folder else None,
                          "reviewed":bool(acknowledged),"reviewable":status in FLAG,
                          "key":raw.hex(),"token":result_token(mode,raw,stamp,status,detail,checked),
@@ -2136,7 +2261,7 @@ def media_worker(payload):
 def main(payload):
     args=payload.get("args") or {}
     action=args.get("action","full")
-    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review","review_media","folders"} | set(RESUME_ACTIONS):
+    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review","review_media","folders","archive_findings"} | set(RESUME_ACTIONS):
         raise ValueError("Unknown task action")
     conn=payload["server_connection"]
     config_dir=conn.get("Dir") or "/config"
@@ -2149,6 +2274,8 @@ def main(payload):
         return review_results(state_dir,args)
     if action=="folders":
         return folder_tree(state_dir,args)
+    if action=="archive_findings":
+        return archive_findings(state_dir,args)
     if action=="set_review":
         return set_review(state_dir,args)
     if action in ("set_reviews","set_matching_reviews"):

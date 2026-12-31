@@ -363,8 +363,9 @@ records. **Mark reviewed** is an explicit separate action.
 ### Tolerant second pass (v0.1.14)
 
 After a complete full check, use **Queue second pass** in the results panel
-(or the corresponding Stash task). This checks only videos with strict
-decode/probe findings, timeouts or unsupported-media findings. It does not
+(or the corresponding Stash task). This checks videos with strict
+decode/probe findings, timeouts or unsupported-media findings, plus flagged
+ZIP/CBZ archives (v0.1.18). It does not
 enumerate or cross-check the library again. It uses a single software
 decoder, checks each primary video and audio stream separately with FFmpeg's
 normal error recovery, and measures decoded duration and available frame
@@ -379,12 +380,36 @@ counts. The configured per-stream decode timeout applies.
 - **Pending:** no second-pass result matching the current strict finding.
 
 **Priority review** excludes only unacknowledged findings with a completed
-tolerant decode. **Needs review** and **All flagged** still show original
+tolerant decode or completed archive CRC validation. **Needs review** and **All flagged** still show original
 findings. No files, strict results, tags or manual acknowledgements are
 modified. Results are saved separately; rerunning the task skips findings
 already checked against the same strict result. New strict findings invalidate
 old second-pass results. The separate `full-second-pass.csv` report contains
 second-pass diagnostics. Refresh results for the latest classifications.
+
+### Archive second pass (v0.1.18)
+
+The first pass is unchanged: archives over 100,000 members or 10 GiB of
+declared expanded data are flagged, and validation stops on the first
+member error. The second pass checks flagged ZIP/CBZ archives with **no
+member-count or expanded-size limit**. It reads each member in bounded
+chunks, verifies CRC and length, and continues past individual failures.
+Nothing is extracted or repaired. Very large archives can require
+substantial CPU time, I/O and central-directory memory.
+
+- **Archive CRC verified:** every listed member passed (including directory
+  entries). This is not image-content validation.
+- **Second pass failed:** one or more members failed, or the ZIP directory
+  could not be read as ZIP.
+- **Inconclusive:** encrypted/unsupported entries or other read problems
+  prevented full validation.
+
+Expand a row's second-pass detail for counts and paginated failed/unverified
+member diagnostics. The separate `full-second-pass-archive-members.csv`
+contains member-level exceptions. Original archive flags and manual review
+status stay intact; only complete second-pass results leave Priority review.
+If interrupted, completed archive results are reused and the unfinished
+archive starts again on the next second pass.
 
 ### Bulk review and direct pagination (v0.1.8)
 
