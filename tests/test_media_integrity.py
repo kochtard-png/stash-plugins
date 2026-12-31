@@ -45,6 +45,10 @@ class Check(unittest.TestCase):
         self.user_tag={"id":"1","name":"Personal tag"}
         self.tags=[self.user_tag.copy()]
         self.settings={}
+        self.api_key=""
+        self.key_rejected=False
+        self.cookie_expired=False
+        self.auth_requests=[]
         self.observe_overlap=False
         self.overlap_seen=False
         self.fail_index=False
@@ -64,12 +68,27 @@ class Check(unittest.TestCase):
             def log_message(self,*_): pass
             def do_POST(self):
                 assert self.path=="/graphql"
-                assert self.headers["Cookie"]=="session=test"
+                key=self.headers.get("ApiKey")
+                cookie=self.headers.get("Cookie")
+                if key:
+                    assert cookie is None,"key requests must not carry the session"
+                    authorized=key==owner.api_key and not owner.key_rejected
+                    auth="key"
+                else:
+                    authorized=cookie=="session=test" and not owner.cookie_expired
+                    auth="session"
+                if not authorized:
+                    self.send_error(401);return
                 data=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 query=data["query"]; v=data["variables"]
-                if "configuration" in query:
+                owner.auth_requests.append((auth,query))
+                if "__typename" in query:
+                    assert auth=="key"
+                    owner.cookie_expired=True
+                    result={"__typename":"Query"}
+                elif "configuration" in query:
                     result={"configuration":{"general":{"stashes":[{"path":str(owner.vid)},{"path":str(owner.pic)}],
-                        "ffmpegPath":FFMPEG,"ffprobePath":FFPROBE},"plugins":{"mediaIntegrity":owner.settings}}}
+                        "ffmpegPath":FFMPEG,"ffprobePath":FFPROBE,"apiKey":owner.api_key},"plugins":{"mediaIntegrity":owner.settings}}}
                 elif "findScenes" in query or "findImages" in query:
                     kind,key,objs=("findScenes","scenes",owner.scenes) if "findScenes" in query else ("findImages","images",owner.images)
                     if owner.observe_overlap and key=="scenes":
@@ -167,6 +186,48 @@ class Check(unittest.TestCase):
         self.assertTrue(output["index_complete"])
         self.assertNotIn("running in parallel",logs)
         self.assertEqual(output["files"],9)
+
+    def test_index_api_key_survives_expired_cookie_and_is_not_persisted(self):
+        # First run creates a partial index using the session. Then resume
+        # through the real entrypoint with a configured key and fresh cookie.
+        self.fail_index=True
+        first,_=self.run_plugin("quick")
+        self.assertFalse(first["index_complete"])
+        self.fail_index=False
+        self.api_key="mock-secret-key-not-for-logs"
+        self.auth_requests.clear()
+        result,logs=self.run_plugin("resume_index_quick")
+        self.assertTrue(result["index_complete"])
+        self.assertIn("Stash index authentication: configured API key",logs)
+        self.assertTrue(self.cookie_expired)
+        calls=[auth for auth,query in self.auth_requests if "findScenes" in query or "findImages" in query]
+        self.assertTrue(calls)
+        self.assertEqual(set(calls),{"key"})
+        self.assertNotIn(self.api_key,logs+json.dumps(result))
+        for path in (self.config/"media-integrity").iterdir():
+            if path.is_file(): self.assertNotIn(self.api_key.encode(),path.read_bytes())
+        # Fresh media scan uses a separate child spawned with the key; the
+        # initial session expires during the header-only validation probe.
+        self.cookie_expired=False
+        self.auth_requests.clear()
+        result,logs=self.run_plugin("quick")
+        self.assertTrue(result["index_complete"])
+        self.assertTrue(self.cookie_expired)
+        calls=[auth for auth,query in self.auth_requests if "findScenes" in query or "findImages" in query]
+        self.assertTrue(calls)
+        self.assertEqual(set(calls),{"key"})
+        self.assertNotIn(self.api_key,logs+json.dumps(result))
+
+    def test_rejected_api_key_falls_back_to_session(self):
+        self.api_key="mock-rejected-secret"
+        self.key_rejected=True
+        result,logs=self.run_plugin("quick")
+        self.assertTrue(result["index_complete"])
+        self.assertIn("API key unavailable or rejected; using existing session",logs)
+        self.assertNotIn(self.api_key,logs+json.dumps(result))
+        calls=[auth for auth,query in self.auth_requests if "findScenes" in query or "findImages" in query]
+        self.assertTrue(calls)
+        self.assertEqual(set(calls),{"session"})
 
     def test_interrupt_parallel_and_resume(self):
         self.block_index=threading.Event()

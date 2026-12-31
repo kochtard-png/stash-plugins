@@ -526,6 +526,15 @@ Temporary read-only Stash index request failures (HTTP 408, 425, 429, 500,
 errors are not retried blindly. HTTP status, retry activity and final
 failure reason appear in the index progress panel.
 
+Starting in v0.1.23, index tasks discover Stash's configured API key using
+the authenticated local GraphQL configuration endpoint, verify the key
+without a cookie, and use it for the index cross-check. This avoids session
+expiry on long checks. If no usable key is available, the plugin retains
+the original session authentication. Credentials are kept in process
+memory or the private index-worker stdin pipe only; never in plugin
+settings, reports, checkpoints or logs. No new API key setting is needed.
+Existing checkpoints remain compatible.
+
 Index pages of 500 entries are committed atomically with their page
 number, count and boundary digest. After an interrupted scan, choose
 **Full/Quick — resume index only** to reuse the compatible checkpoint

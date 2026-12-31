@@ -124,7 +124,7 @@ class StashConnectionError(RuntimeError):
 
 class Stash:
     def __init__(self, connection):
-        self.connection=connection
+        self.connection=dict(connection)
         scheme = connection.get("Scheme", "http")
         host = connection.get("Host") or "127.0.0.1"
         port = int(connection.get("Port", 9999))
@@ -134,8 +134,11 @@ class Stash:
             host = "[" + host + "]"
         self.url = f"{scheme}://{host}:{port}/graphql"
         self.headers = {"Content-Type":"application/json", "Accept":"application/json"}
+        key=connection.get("ApiKey")
         cookie = connection.get("SessionCookie") or {}
-        if cookie.get("Name") and cookie.get("Value"):
+        if isinstance(key,str) and key:
+            self.headers["ApiKey"]=key
+        elif cookie.get("Name") and cookie.get("Value"):
             self.headers["Cookie"] = cookie["Name"]+"="+cookie["Value"]
         # Do not send session credentials through proxy environment variables or redirects.
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
@@ -160,6 +163,27 @@ class Stash:
         if not isinstance(result.get("data"), dict):
             raise RuntimeError("Stash API returned no data")
         return result["data"]
+
+    def index_client(self):
+        """Discover Stash's configured key using the current authorized session.
+        Scope the key to the index client; never put it in reports or settings.
+        """
+        try:
+            key=self.gql("query { configuration { general { apiKey } } }")["configuration"]["general"].get("apiKey")
+            if not isinstance(key,str) or not key.strip():
+                log("Stash index authentication: existing session (no configured API key)")
+                return self
+            connection={**self.connection,"ApiKey":key}
+            connection.pop("SessionCookie",None)
+            client=Stash(connection)
+            # Verify the header alone works before abandoning the valid cookie.
+            client.gql("query { __typename }")
+        except (RuntimeError,OSError,ValueError,KeyError,TypeError,AttributeError):
+            # Errors from the credential lookup/probe must never expose the key.
+            log("Stash index API key unavailable or rejected; using existing session","w")
+            return self
+        log("Stash index authentication: configured API key")
+        return client
 
     def config(self):
         data = self.gql("query { configuration { general { stashes { path } ffmpegPath ffprobePath } plugins(include:[\"mediaIntegrity\"]) } }")
@@ -2541,7 +2565,7 @@ def main(payload):
     api=Stash(conn)
     if action in ("resume_index_full","resume_index_quick","restart_index_full","restart_index_quick"):
         store=Store(state_dir)
-        try: return index_only(store,api,action.rsplit("_",1)[1],restart=action.startswith("restart"))
+        try: return index_only(store,api.index_client(),action.rsplit("_",1)[1],restart=action.startswith("restart"))
         finally: store.close()
     general,settings=api.config()
     if action=="review_media":
@@ -2599,7 +2623,9 @@ def main(payload):
         index_mode=args.get("index_mode","full")
         if index_mode not in INDEX_MODES:
             raise ValueError("Invalid Stash cross-check mode")
-        result=scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=not bool(settings.get("sequentialIndex",False)),gpus=tuple(gpus),devices=devices,patterns=patterns,requested=requested,index_mode=index_mode,cpu_video="cpu" in selected,archive_worker=archive_worker)
+        skip_index=RESUME_ACTIONS.get(action,("full",False,False))[2]
+        index_api=api.index_client() if index_mode!="none" and not skip_index else api
+        result=scan(store,roots,index_api,action,ffprobe,ffmpeg,threads,timeout,parallel=not bool(settings.get("sequentialIndex",False)),gpus=tuple(gpus),devices=devices,patterns=patterns,requested=requested,index_mode=index_mode,cpu_video="cpu" in selected,archive_worker=archive_worker)
         if index_mode=="full" and action not in RESUME_ACTIONS and action!="quick" and settings.get("tagAfterScan") and result and result["complete"] and result["index_complete"]:
             result.update(apply_tags(store,api,bool(settings.get("tagPassed",False))))
         progress(1)
