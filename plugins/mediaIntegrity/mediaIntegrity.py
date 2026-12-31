@@ -105,6 +105,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class Stash:
     def __init__(self, connection):
+        self.connection=connection
         scheme = connection.get("Scheme", "http")
         host = connection.get("Host") or "127.0.0.1"
         port = int(connection.get("Port", 9999))
@@ -140,7 +141,7 @@ class Stash:
         config = data["configuration"]
         return config["general"], (config.get("plugins") or {}).get(PLUGIN, {}) or {}
 
-    def objects(self, kind, roots):
+    def objects(self, kind, roots, on_count=None, include_tags=True):
         # Stash v0.32 supports path MATCHES_REGEX on both scene and image filters.
         # Match an absolute directory boundary, not just a substring; escape
         # regex metacharacters (Go regexp accepts the standard escaped syntax).
@@ -154,11 +155,13 @@ class Stash:
         else:
             query = """query($filter:FindFilterType!,$scope:ImageFilterType!){findImages(filter:$filter,image_filter:$scope){count images{id visual_files{... on ImageFile{path zip_file{path}} ... on VideoFile{path zip_file{path}}} tags{id name}}}}"""
             key, items = "findImages", "images"
+        if not include_tags: query=query.replace(" tags{id name}","")
         page = 1
         while True:
             data = self.gql(query, {"filter":{"page":page,"per_page":500,"sort":"id","direction":"ASC"},
                                     "scope":{"path":scope}})[key]
             if page == 1:
+                if on_count: on_count(data["count"])
                 log(f"Stash index: {data['count']:,} {kind} entries matching scan roots")
             batch = data[items]
             for obj in batch:
@@ -332,6 +335,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS links(mode TEXT,run TEXT,path BLOB,kind TEXT,object_id TEXT,PRIMARY KEY(mode,run,path,kind,object_id));
         CREATE TABLE IF NOT EXISTS walk_errors(path TEXT,error TEXT);
         CREATE TABLE IF NOT EXISTS scan_progress(mode TEXT PRIMARY KEY,run TEXT NOT NULL,state TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS index_progress(mode TEXT PRIMARY KEY,run TEXT NOT NULL,state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS inventory_parts(mode TEXT,path BLOB,source INTEGER,PRIMARY KEY(mode,source,path));
         CREATE TABLE IF NOT EXISTS inventory_cache(mode TEXT PRIMARY KEY,roots TEXT NOT NULL,
             physical_at TEXT,index_at TEXT,skipped INTEGER NOT NULL DEFAULT 0,legacy INTEGER NOT NULL DEFAULT 0);
@@ -446,10 +450,10 @@ class ScanProgress:
                     current=None,current_size=None,current_started=None)
 
 
-def scan_lock_held(directory,mode):
+def scan_lock_held(directory,mode,lock_type="progress"):
     """A kernel lock, not a stale PID or heartbeat, proves the scan owns its lock."""
     try:
-        with open(os.path.join(directory,mode+"-progress.lock"),"rb") as f:
+        with open(os.path.join(directory,mode+"-"+lock_type+".lock"),"rb") as f:
             try:
                 fcntl.flock(f,fcntl.LOCK_SH|fcntl.LOCK_NB)
             except BlockingIOError:
@@ -470,6 +474,7 @@ def scan_progress_results(directory):
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_progress'").fetchone()
+        index_exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='index_progress'").fetchone()
         for mode,run,started,complete,checked,reused in db.execute(
                 "SELECT mode,run,started,completed,checked,reused FROM runs"):
             row=db.execute("SELECT state FROM scan_progress WHERE mode=? AND run=?",(mode,run)).fetchone() if exists else None
@@ -489,10 +494,28 @@ def scan_progress_results(directory):
             processed=state["checked"]+state["reused"]
             remaining=None if state["total"] is None else max(0,state["total"]-processed)
             state["remaining"]=remaining
+            state["media_elapsed"]=state.get("check_elapsed",0)
+            if active and state["phase"]=="checking" and state.get("current_started"):
+                state["media_elapsed"]+=max(0,result["server_time"]-state["current_started"])
             state["eta_seconds"]=None
             if active and state["phase"]=="checking" and remaining is not None and processed>=10 and state["check_elapsed"]>=30:
                 # File-count estimate; reused results and varying file sizes can skew it.
                 state["eta_seconds"]=round(remaining*state["check_elapsed"]/processed)
+            if index_exists:
+                idx=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+                if idx:
+                    index=json.loads(idx[0])
+                    if index["phase"]=="running" and (not active or (state.get("parallel_index") and not scan_lock_held(directory,mode,"index"))):
+                        index["phase"]="interrupted"
+                    end=result["server_time"] if index["phase"]=="running" else index.get("finished") or index["updated"]
+                    index["elapsed"]=max(0,end-index["started"])
+                    index["processed"]=sum(index["counts"].values())
+                    total=index["totals"].get(index["kind"])
+                    done=index["counts"].get(index["kind"],0)
+                    duration=max(0,end-index.get("kind_started",end))
+                    index["kind_total"]=total
+                    index["eta_seconds"]=round(max(0,total-done)*duration/done) if index["phase"]=="running" and total is not None and done>=100 and duration>=30 else None
+                    state["index_progress"]=index
             result["scans"][mode]=state
         return result
     finally:
@@ -538,7 +561,7 @@ def prepare_resume(store,roots,mode,skip_files,skip_index):
     return row
 
 
-def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_index=False):
+def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_index=False, parallel=False):
     db=store.db
     db.execute("DELETE FROM inventory")
     db.execute("DELETE FROM walk_errors")
@@ -595,60 +618,147 @@ def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_in
         db.execute("UPDATE inventory_cache SET physical_at=?,skipped=? WHERE mode=?",(physical_at,skipped,mode))
         telemetry.update(inventory_at=physical_at,discovered=files)
         db.commit()
-    index_complete=True
+    # Physical inventory is immutable while the independent index process runs.
+    db.execute("INSERT OR IGNORE INTO inventory SELECT path FROM inventory_parts WHERE mode=? AND source=0",(mode,))
+    db.commit()
+    index_complete=False
     if skip_index:
         index_at=db.execute("SELECT index_at FROM inventory_cache WHERE mode=?",(mode,)).fetchone()[0]
         telemetry.update(index_reused=True,index_at=index_at,current=None)
+        db.execute("UPDATE runs SET index_complete=1 WHERE mode=? AND run=?",(mode,run))
         db.commit()
+        index_complete=True
         log("Reusing Stash index cross-check (snapshot "+index_at+")")
-    else:
-        # Index-only paths (including missing indexed files) are kept separately.
+    elif not parallel:
         telemetry.update(phase="index",current=None,discovered=files)
         db.commit()
-        try:
-            for kind in ("scene","image"):
-                n=0
-                telemetry.update(index_kind=kind,index_entries=0)
-                db.commit()
-                for obj in api.objects(kind, roots):
-                    for path in paths_of(obj,kind):
-                        if not any(inside(path,root) for root in roots):
-                            continue
-                        if not any(inside(path,root) and os.path.realpath(path)==os.path.join(os.path.realpath(root),os.path.relpath(path,root)) for root in roots):
-                            continue
-                        raw=os.fsencode(path)
-                        db.execute("INSERT OR IGNORE INTO links VALUES(?,?,?,?,?)",(mode,run,raw,kind,str(obj["id"])))
-                        if not os.path.islink(path):
-                            db.execute("INSERT OR IGNORE INTO inventory_parts VALUES(?,?,1)",(mode,raw))
-                    n+=1
-                    if n%1000==0 or time.time()-telemetry.state["updated"]>=2:
-                        telemetry.update(index_entries=n)
-                        db.commit()
-                        if n%1000==0:log(f"Cross-checked {n:,} Stash {kind} entries")
-                telemetry.update(index_entries=n)
-                db.commit()
-        except RuntimeError as exc:
-            index_complete=False
-            log("Index cross-check incomplete; filesystem scan will continue: "+str(exc),"w")
-        index_at=now() if index_complete else None
-        db.execute("UPDATE inventory_cache SET index_at=? WHERE mode=?",(index_at,mode))
+        index_complete=index_phase(db,api,mode,run,roots)
+        index_at=db.execute("SELECT index_at FROM inventory_cache WHERE mode=?",(mode,)).fetchone()[0]
         telemetry.update(index_at=index_at)
         db.commit()
-    # Build the union from the two independently cached sources. No tree walk.
-    db.execute("INSERT OR IGNORE INTO inventory SELECT path FROM inventory_parts WHERE mode=?",(mode,))
-    db.commit()
+    if not parallel or skip_index:
+        db.execute("INSERT OR IGNORE INTO inventory SELECT path FROM inventory_parts WHERE mode=? AND source=1",(mode,))
+        db.commit()
     return skipped,errors,index_complete
 
 
-def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout):
+def index_phase(db,api,mode,run,roots):
+    """Fetch Stash objects outside write transactions; commit bounded batches."""
+    state=dict(phase="running",kind="scene",counts={"scene":0,"image":0},totals={},
+               started=time.time(),kind_started=time.time(),finished=None)
+    resolved=[(root,os.path.realpath(root)) for root in roots]
+    def checkpoint():
+        state["updated"]=time.time()
+        db.execute("INSERT OR REPLACE INTO index_progress VALUES(?,?,?)",(mode,run,json.dumps(state)))
+    checkpoint();db.commit()
+    try:
+        for kind in ("scene","image"):
+            state.update(kind=kind,kind_started=time.time())
+            checkpoint();db.commit()
+            links=[]; paths=[]
+            def flush():
+                if links: db.executemany("INSERT OR IGNORE INTO links VALUES(?,?,?,?,?)",links)
+                if paths: db.executemany("INSERT OR IGNORE INTO inventory_parts VALUES(?,?,1)",paths)
+                checkpoint();db.commit()
+                links.clear();paths.clear()
+            def count(n):
+                state["totals"][kind]=n
+                checkpoint();db.commit()
+            objects=api.objects(kind,roots,on_count=count,include_tags=False) if isinstance(api,Stash) else api.objects(kind,roots)
+            for obj in objects:
+                for path in paths_of(obj,kind):
+                    if not any(inside(path,root) and os.path.realpath(path)==os.path.join(real,os.path.relpath(path,root)) for root,real in resolved):
+                        continue
+                    raw=os.fsencode(path)
+                    links.append((mode,run,raw,kind,str(obj["id"])))
+                    if not os.path.islink(path): paths.append((mode,raw))
+                state["counts"][kind]+=1
+                n=state["counts"][kind]
+                if n%500==0 or len(links)>=2000 or time.time()-state["updated"]>=2:
+                    flush()
+                    if n%1000==0: log(f"Cross-checked {n:,} Stash {kind} entries")
+            state["totals"][kind]=max(state["counts"][kind],state["totals"].get(kind,0))
+            flush()
+        state.update(phase="done",finished=time.time())
+        db.execute("UPDATE inventory_cache SET index_at=? WHERE mode=?",(now(),mode))
+        db.execute("UPDATE runs SET index_complete=1 WHERE mode=? AND run=?",(mode,run))
+        checkpoint();db.commit()
+        return True
+    except BaseException as exc:
+        # An unfinished batch is rolled back; never claim a partial index is reusable.
+        db.rollback()
+        saved=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+        if saved: state=json.loads(saved[0])
+        state.update(phase="interrupted" if isinstance(exc,KeyboardInterrupt) else "failed",finished=time.time())
+        checkpoint();db.commit()
+        if isinstance(exc,KeyboardInterrupt): raise
+        log("Index cross-check incomplete; filesystem scan will continue: "+clean(exc),"w")
+        return False
+
+
+def start_index_worker(store,api,mode,run,roots):
+    # Separate process: the decoder launcher uses Linux preexec_fn and must
+    # remain single-threaded. Credentials travel only over a private stdin pipe.
+    payload=dict(directory=store.directory,connection=api.connection,mode=mode,run=run,roots=roots)
+    proc=subprocess.Popen([sys.executable,os.path.abspath(__file__),"--index-worker"],
+                          stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,
+                          preexec_fn=child_guard if LIBC else None)
+    try:
+        proc.stdin.write(json.dumps(payload).encode())
+        proc.stdin.close()
+    except BaseException:
+        stop_index_worker(proc)
+        raise
+    return proc
+
+
+def stop_index_worker(proc):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try: proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill();proc.wait()
+
+
+def index_worker_main(payload):
+    db=sqlite3.connect(os.path.join(payload["directory"],"integrity.sqlite3"),timeout=30)
+    try:
+        db.execute("PRAGMA synchronous=FULL")
+        with open(os.path.join(payload["directory"],payload["mode"]+"-index.lock"),"a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return index_phase(db,Stash(payload["connection"]),payload["mode"],payload["run"],payload["roots"])
+    finally:
+        db.close()
+
+
+def inventory_batches(db,mode,run,remaining_only=False,batch_size=500):
+    """Keyset batches close each read cursor before either process writes."""
+    last=None
+    while True:
+        where=[];params=[]
+        if last is not None:
+            where.append("i.path>?");params.append(last)
+        if remaining_only:
+            where.append("NOT EXISTS (SELECT 1 FROM records r WHERE r.mode=? AND r.path=i.path AND r.seen=?)")
+            params.extend((mode,run))
+        sql="SELECT i.path FROM inventory i"+(" WHERE "+" AND ".join(where) if where else "")+" ORDER BY i.path LIMIT ?"
+        batch=db.execute(sql,[*params,batch_size]).fetchall()
+        if not batch: return
+        last=batch[-1][0]
+        yield from batch
+
+
+def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=None):
     mode,skip_files,skip_index=RESUME_ACTIONS.get(action,("quick" if action=="quick" else "full",False,False))
+    if parallel is None: parallel=isinstance(api,Stash)
+    parallel=bool(parallel and not skip_index)
     # Separate from the global task lock, so export/tag tasks cannot look like scans.
     with open(os.path.join(store.directory,mode+"-progress.lock"),"a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        return scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files,skip_index)
+        return scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files,skip_index,parallel)
 
 
-def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files=False,skip_index=False):
+def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files=False,skip_index=False,parallel=False):
     db=store.db
     if skip_files or skip_index:
         prepare_resume(store,roots,mode,skip_files,skip_index)
@@ -660,12 +770,16 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
     db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?,0,0,0,0,0,0)",
                (mode,run,json.dumps(roots),now()))
     telemetry=ScanProgress(db,mode,run)
-    telemetry.update(inventory_reused=skip_files,index_reused=skip_index)
+    telemetry.update(inventory_reused=skip_files,index_reused=skip_index,parallel_index=parallel)
     db.commit()
     log("Scan roots: " + "; ".join(roots))
     progress(0)
+    worker=None
     try:
-        skipped,errors,index_complete=inventory(store,roots,api,mode,run,telemetry,skip_files,skip_index)
+        skipped,errors,index_complete=inventory(store,roots,api,mode,run,telemetry,skip_files,skip_index,parallel)
+        if parallel:
+            # Ensure SQLite waits briefly for bounded index batch commits.
+            db.execute("PRAGMA busy_timeout=30000")
         db.execute("UPDATE runs SET walk_errors=?,index_complete=?,skipped=? WHERE mode=?",
                    (errors,int(index_complete),skipped,mode));db.commit()
         with open(os.path.join(store.directory,mode+"-walk-errors.csv.tmp"),"w",encoding="utf-8",newline="") as f:
@@ -675,63 +789,101 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
         log(f"Inventory ready: {total:,} files; {errors} walk errors")
         telemetry.begin_checks(total)
         db.commit()
+        if parallel:
+            try:
+                worker=start_index_worker(store,api,mode,run,roots)
+                log("Stash index cross-check running in parallel with media checks")
+            except Exception as exc:
+                log("Could not start index worker; continuing filesystem checks: "+clean(exc),"w")
         checked=reused=flagged=checked_bytes=reused_bytes=0
         last=0
         resolved_roots=[(root,os.path.realpath(root)) for root in roots]
-        for i,(raw,) in enumerate(db.execute("SELECT path FROM inventory ORDER BY path"),1):
-            path=os.fsdecode(raw)
-            st=None
-            try:
-                # Snapshots may outlive directory renames or symlink changes.
-                if not any(inside(path,root) and os.path.realpath(path)==os.path.join(real,os.path.relpath(path,root)) for root,real in resolved_roots):
-                    status,detail="CHANGED","Path no longer resolves within its scan root without symlinks"
-                    st=None
+        progress_floor=0.05
+        def check_files(remaining_only=False):
+            nonlocal checked,reused,flagged,checked_bytes,reused_bytes,last
+            for i,(raw,) in enumerate(inventory_batches(db,mode,run,remaining_only),checked+reused+1):
+                path=os.fsdecode(raw)
+                st=None
+                try:
+                    # Snapshots may outlive directory renames or symlink changes.
+                    if not any(inside(path,root) and os.path.realpath(path)==os.path.join(real,os.path.relpath(path,root)) for root,real in resolved_roots):
+                        status,detail="CHANGED","Path no longer resolves within its scan root without symlinks"
+                        st=None
+                    else:
+                        st=os.lstat(path)
+                    if st is None:
+                        pass
+                    elif not stat.S_ISREG(st.st_mode):
+                        # A file may have become a symlink since inventory. Do not follow.
+                        status,detail="CHANGED","Not a regular file at check time"
+                        st=None
+                    else:
+                        status=detail=None
+                except FileNotFoundError:
+                    status,detail="MISSING","Indexed or inventoried path now missing"
+                except OSError as exc:
+                    status,detail="STAT_ERROR",clean(exc)
+                if st:
+                    stamp=json.dumps([VERSION,*signature(st)])
+                    old=db.execute("SELECT stamp,status FROM records WHERE mode=? AND path=?",(mode,raw)).fetchone()
+                    reuse=old and old[0]==stamp and action!="fresh" and old[1] not in ("CHANGED","MISSING","STAT_ERROR") and (action!="retry" or old[1] in GOOD)
+                    if reuse:
+                        store.mark_reused(mode,raw,run,commit=False);reused+=1;reused_bytes+=st.st_size;status=old[1]
+                    else:
+                        if st.st_size>=500*1024**2:
+                            log(f"Checking {display_path(raw)} ({st.st_size/1e9:.2f} GB)")
+                        telemetry.update(current=display_path(raw),current_size=st.st_size,current_started=time.time())
+                        db.commit()
+                        status,detail=inspect(path,st,classify(raw),mode,ffprobe,ffmpeg,threads,timeout)
+                        try:
+                            if signature(os.lstat(path))!=signature(st):
+                                status,detail="CHANGED","File changed during validation"
+                        except OSError:
+                            status,detail="CHANGED","File disappeared during validation"
+                        store.put(mode,raw,st,status,detail,run,commit=False);checked+=1;checked_bytes+=st.st_size
                 else:
-                    st=os.lstat(path)
-                if st is None:
-                    pass
-                elif not stat.S_ISREG(st.st_mode):
-                    # A file may have become a symlink since inventory. Do not follow.
-                    status,detail="CHANGED","Not a regular file at check time"
-                    st=None
-                else:
-                    status=detail=None
-            except FileNotFoundError:
-                status,detail="MISSING","Indexed or inventoried path now missing"
-            except OSError as exc:
-                status,detail="STAT_ERROR",clean(exc)
-            if st:
-                stamp=json.dumps([VERSION,*signature(st)])
-                old=db.execute("SELECT stamp,status FROM records WHERE mode=? AND path=?",(mode,raw)).fetchone()
-                reuse=old and old[0]==stamp and action!="fresh" and old[1] not in ("CHANGED","MISSING","STAT_ERROR") and (action!="retry" or old[1] in GOOD)
-                if reuse:
-                    store.mark_reused(mode,raw,run,commit=False);reused+=1;reused_bytes+=st.st_size;status=old[1]
-                else:
-                    if st.st_size>=500*1024**2:
-                        log(f"Checking {display_path(raw)} ({st.st_size/1e9:.2f} GB)")
-                    telemetry.update(current=display_path(raw),current_size=st.st_size,current_started=time.time())
-                    db.commit()
-                    status,detail=inspect(path,st,classify(raw),mode,ffprobe,ffmpeg,threads,timeout)
-                    try:
-                        if signature(os.lstat(path))!=signature(st):
-                            status,detail="CHANGED","File changed during validation"
-                    except OSError:
-                        status,detail="CHANGED","File disappeared during validation"
-                    store.put(mode,raw,st,status,detail,run,commit=False);checked+=1;checked_bytes+=st.st_size
-            else:
-                store.put(mode,raw,None,status,detail,run,commit=False);checked+=1
-            if status in FLAG:
-                flagged+=1
-                if not st or not reuse:
-                    log(f"{status}: {display_path(raw)} - {detail}","w")
-            db.execute("UPDATE runs SET checked=?,reused=? WHERE mode=?",(checked,reused,mode))
-            telemetry.checked(checked,reused,flagged,checked_bytes,reused_bytes)
+                    store.put(mode,raw,None,status,detail,run,commit=False);checked+=1
+                if status in FLAG:
+                    flagged+=1
+                    if not st or not reuse:
+                        log(f"{status}: {display_path(raw)} - {detail}","w")
+                db.execute("UPDATE runs SET checked=?,reused=? WHERE mode=?",(checked,reused,mode))
+                telemetry.checked(checked,reused,flagged,checked_bytes,reused_bytes)
+                db.commit()
+                t=time.monotonic()
+                if t-last>=3 or i==total:
+                    progress(max(progress_floor,0.05+(0.85 if parallel and not remaining_only else 0.94)*i/max(1,total)))
+                    log(f"{i:,}/{total:,} | checked {checked:,} | resumed {reused:,} | review {flagged:,}")
+                    last=t
+        check_files()
+        if parallel:
+            progress_floor=0.90 if total else 0.05
+            if worker is not None and worker.poll() is None:
+                telemetry.update(phase="waiting_index",current=None,current_size=None)
+                db.commit()
+                log("Physical file checks finished; waiting for Stash index")
+            waiting_start=time.monotonic()
+            code=worker.wait() if worker is not None else 1
+            telemetry.check_clock+=time.monotonic()-waiting_start
+            worker=None
+            # If the worker died unexpectedly, partial links remain unknown.
+            index_complete=bool(code==0 and db.execute("SELECT index_complete FROM runs WHERE mode=? AND run=?",(mode,run)).fetchone()[0])
+            if not index_complete:
+                db.execute("UPDATE runs SET index_complete=0 WHERE mode=? AND run=?",(mode,run))
+                db.execute("UPDATE inventory_cache SET index_at=NULL WHERE mode=?",(mode,))
+                failed=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+                meta=json.loads(failed[0]) if failed else dict(kind="scene",counts={"scene":0,"image":0},totals={},started=time.time(),kind_started=time.time())
+                if meta.get("phase") not in ("failed","interrupted"):
+                    meta.update(phase="failed",finished=time.time(),updated=time.time())
+                    db.execute("INSERT OR REPLACE INTO index_progress VALUES(?,?,?)",(mode,run,json.dumps(meta)))
+                log("Stash index incomplete; processing any indexed paths already discovered","w")
+            index_at=db.execute("SELECT index_at FROM inventory_cache WHERE mode=?",(mode,)).fetchone()[0]
+            db.execute("INSERT OR IGNORE INTO inventory SELECT path FROM inventory_parts WHERE mode=? AND source=1",(mode,))
+            total=db.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+            telemetry.update(phase="checking",total=total,discovered=total,index_at=index_at,reconciling=True)
             db.commit()
-            t=time.monotonic()
-            if t-last>=3 or i==total:
-                progress(0.05+0.94*i/max(1,total))
-                log(f"{i:,}/{total:,} | checked {checked:,} | resumed {reused:,} | review {flagged:,}")
-                last=t
+            log(f"Reconciling inventory: {max(0,total-checked-reused):,} additional indexed paths")
+            check_files(remaining_only=True)
         # If a mount disappeared mid-run, do not present the scan as complete.
         roots_present=all(os.path.isdir(root) for root in roots)
         complete=errors==0 and roots_present
@@ -743,6 +895,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
     except BaseException:
         # Keep partial checkpoints and distinguish stopped scans from live work.
         db.rollback()
+        stop_index_worker(worker)
         telemetry.update(phase="interrupted",finished=time.time())
         db.commit()
         store.export(mode)
@@ -1040,7 +1193,7 @@ def main(payload):
         if RESUME_ACTIONS.get(action,("quick" if action=="quick" else "full",False,False))[0]!="quick":
             ffprobe=binary(general.get("ffprobePath"),"ffprobe")
             ffmpeg=binary(general.get("ffmpegPath"),"ffmpeg")
-        result=scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout)
+        result=scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=not bool(settings.get("sequentialIndex",False)))
         if action not in RESUME_ACTIONS and action!="quick" and settings.get("tagAfterScan") and result and result["complete"] and result["index_complete"]:
             result.update(apply_tags(store,api,bool(settings.get("tagPassed",False))))
         progress(1)
@@ -1053,6 +1206,14 @@ if __name__=="__main__":
     def interrupted(sig, frame):
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM,interrupted)
+    if sys.argv[1:]==["--index-worker"]:
+        try:
+            sys.exit(0 if index_worker_main(json.load(sys.stdin)) else 1)
+        except KeyboardInterrupt:
+            sys.exit(130)
+        except Exception as exc:
+            log("Index worker failed: "+clean(exc),"w")
+            sys.exit(1)
     try:
         output=main(json.load(sys.stdin))
         print(json.dumps({"output":output},ensure_ascii=True),flush=True)

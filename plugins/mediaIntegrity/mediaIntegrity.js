@@ -41,7 +41,7 @@
       mins=Math.floor(seconds/60)%60, secs=seconds%60;
     return (days?days+"d ":"")+(hours||days?hours+"h ":"")+(mins||hours||days?mins+"m ":"")+(!days&&!hours?secs+"s":"").trimEnd();
   };
-  const phases={inventory:"Discovering files",index:"Cross-checking Stash index",checking:"Checking files",
+  const phases={inventory:"Discovering files",index:"Cross-checking Stash index",checking:"Checking files",waiting_index:"Physical checks finished — waiting for Stash index",
     export:"Exporting reports",done:"Scan complete",incomplete:"Finished — incomplete coverage",interrupted:"Interrupted — resume to continue",legacy:"Previous scan"};
   function ProgressPanel({snapshot,mode,error,onSwitch}) {
     const state=snapshot?.scans?.[mode];
@@ -50,6 +50,12 @@
     const processed=state?(state.checked??0)+(state.reused??0):0;
     const known=state?.total!=null;
     const percentage=known?(state.total===0?100:Math.min(100,100*processed/state.total)):null;
+    const index=state?.index_progress;
+    const indexCounts=index?.counts??{};
+    const indexKnown=index?.kind_total!=null;
+    const indexDone=index?.phase==="done";
+    const indexPercent=indexDone?100:indexKnown?(index.kind_total===0?100:Math.min(100,100*(indexCounts[index.kind]??0)/index.kind_total)):null;
+    const provisional=state?.parallel_index&&!state?.reconciling;
     const legacy=state?.phase==="legacy";
     const phase=legacy?(state.complete?"Scan complete (previous version)":"Incomplete checkpoint (previous version)"):phases[state?.phase];
     return h("section",{className:"mi-progress-panel","aria-label":"Live scan progress"},
@@ -60,8 +66,8 @@
       otherActive?h("div",{className:"mi-other-scan"},h("span",null,(other==="quick"?"Quick readability":"Full integrity")+" scan is running."),btn("View running scan",()=>onSwitch(other))):null,
       !state?h("p",null,snapshot?"No scan has been started for this mode.":"Waiting for progress…"):
       h(React.Fragment,null,
-        h("div",{className:"mi-progress-phase"},h("strong",null,phase||"Unknown phase"),
-          percentage!==null?h("strong",null,percentage.toFixed(1)+"%"):null),
+        h("div",{className:"mi-progress-phase"},h("strong",null,state.reconciling&&state.phase==="checking"?"Reconciling indexed-only files":phase||"Unknown phase"),
+          percentage!==null?h("strong",null,percentage.toFixed(1)+"%"+(provisional?" of physical inventory":"")):null),
         state.inventory_reused||state.index_reused?h("div",{className:"mi-current"},
           h("strong",null,"Saved snapshot in use"),
           state.inventory_reused?h("div",null,"Filesystem inventory: "+(state.inventory_at?new Date(state.inventory_at).toLocaleString():"saved")):null,
@@ -69,13 +75,22 @@
           h("small",null,"New files or changed Stash associations may be absent. Run a normal scan to refresh both.")):null,
         !legacy?h("progress",{className:"mi-scan-bar",max:100,...(percentage!==null?{value:percentage}:state.active?{}:{value:0}),"aria-label":"Files processed"}):null,
         h("div",{className:"mi-progress-stats"},
-          tile(known?"Total files":"Discovered",legacy?"—":num(state.total??state.discovered)),
+          tile(known?(provisional?"Physical files":"Total files"):"Discovered",legacy?"—":num(state.total??state.discovered)),
           tile("Processed",num(processed)),tile("Remaining",state.remaining==null?"—":num(state.remaining)),
           tile("Newly checked",num(state.checked)),tile("Reused",num(state.reused)),
           tile("Flagged",state.flagged==null?"—":num(state.flagged),state.flagged?"mi-warn-tile":""),
           tile("Newly checked file size",bytes(state.checked_bytes)),tile("Reused file size",bytes(state.reused_bytes)),
-          tile("Elapsed",duration(state.elapsed)),tile("Est. remaining",duration(state.eta_seconds))),
-        state.phase==="index"?h("p",{className:"mi-current"}, "Cross-checked "+num(state.index_entries)+" "+(state.index_kind||"Stash")+" entries"):null,
+          tile("Elapsed (scan)",duration(state.elapsed)),tile("Media elapsed",duration(state.media_elapsed)),tile("Media ETA",duration(state.eta_seconds))), 
+        index?h("div",{className:"mi-index-progress"},
+          h("div",{className:"mi-progress-phase"},h("strong",null,"Stash index cross-check"),
+            h("span",{className:"mi-status "+(indexDone?"mi-good":"mi-neutral")},({running:"Running",done:"Complete",failed:"Incomplete — failed",interrupted:"Interrupted"})[index.phase]||index.phase)),
+          h("div",{className:"mi-progress-phase"},h("span",null,indexDone?"All queried entries":(index.kind==="scene"?"Scenes":"Images")+" · "+num(indexCounts[index.kind])+(indexKnown?" / "+num(index.kind_total):" entries")),
+            indexPercent!==null?h("strong",null,indexPercent.toFixed(1)+"%"):null),
+          h("progress",{className:"mi-scan-bar",max:100,...(indexPercent!=null?{value:indexPercent}:index.phase==="running"?{}:{value:0}),"aria-label":"Stash index progress"}),
+          h("div",{className:"mi-progress-stats"},tile("Scenes",num(indexCounts.scene)),tile("Images",num(indexCounts.image)),tile("Total entries",num(index.processed)),
+            tile("Index elapsed",duration(index.elapsed)),tile("Current type ETA",duration(index.eta_seconds))),
+          h("small",{className:"mi-progress-note"},"Index progress counts Stash objects, not files. Indexed-only paths are checked after the physical pass.")):null,
+        state.phase==="index"&&!index?h("p",{className:"mi-current"}, "Cross-checked "+num(state.index_entries)+" "+(state.index_kind||"Stash")+" entries"):null,
         state.current?h("div",{className:"mi-current"},h("small",null,state.phase==="inventory"?"Enumerating folder":state.active?"Current file":"Last recorded path"),
           h("div",null,state.current),state.current_size!=null?h("small",null,bytes(state.current_size)+(state.current_started&&state.active?" · "+duration(snapshot.server_time-state.current_started)+" on this file":"")):null):null,
         h("small",{className:"mi-progress-note"},legacy?"Detailed live progress is available from the next scan; existing results are unchanged.":

@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.5
+# Media Integrity Checker v0.1.6
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -58,6 +58,36 @@ is not run by any of the new resume tasks; explicit tagging still uses fresh
 Stash metadata. All prior results and review acknowledgements are preserved
 subject to the existing check-identity rules. Use the normal scan periodically
 to discover new files and refresh the index.
+
+## Parallel Stash cross-check
+
+From v0.1.6, physical filesystem enumeration finishes first. A separate
+local index worker then queries Stash while the existing single media worker
+checks the physical inventory. The two workers checkpoint independently in
+SQLite WAL mode; index writes are batched and no database write transaction
+is held during network requests or decoding. The index query omits unused
+tags. FFmpeg continues to run one file at a time with its existing child
+termination protection. After both passes, the scanner checks any additional
+indexed-only paths (including missing files), without rechecking the physical
+paths. The results table suppresses unindexed findings until the index
+cross-check completes.
+
+The interface has separate media and index progress, elapsed time, and
+approximate ETA. The physical-file total can increase at reconciliation when
+indexed-only paths are added. The index bar is for the current Stash object
+type (scene or image); both counts are displayed. The current-type ETA is
+only shown once enough entries and time are available. Neither estimate is
+a precise whole-job completion time.
+
+Enable **Sequential index cross-check** to use the earlier order if parallel
+work competes for server resources. Fast resume still skips cached phases as
+requested. If a scan is interrupted before the index completes, completed
+physical checks and the completed filesystem inventory remain reusable; the
+unfinished index phase must restart to avoid omissions from stale pagination.
+If the index completes independently, its snapshot is reusable even if media
+checking is interrupted. A failed index does not discard physical results,
+but indexed associations are treated as incomplete. The index worker and
+decoder are stopped when their parent task terminates on Linux.
 
 ## Review results in Stash
 

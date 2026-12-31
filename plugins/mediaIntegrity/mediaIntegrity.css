@@ -61,3 +61,6 @@
 .mi-progress-note{display:block;margin-top:.6rem}
 .mi-other-scan{margin:.6rem 0;padding:.5rem;border:1px solid #7398c8;border-radius:.3rem;justify-content:space-between}
 .mi-progress-error{color:#e6ae62;overflow-wrap:anywhere}
+
+.mi-index-progress{border-top:1px solid rgba(150,160,170,.35);margin-top:.9rem;padding-top:.4rem}
+.mi-index-progress .mi-scan-bar{accent-color:#7398c8}

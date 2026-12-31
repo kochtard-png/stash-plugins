@@ -1,6 +1,6 @@
 name: Media Integrity Checker
 description: Read and decode media files to find corruption with resumable history and optional Stash review tags.
-version: 0.1.5
+version: 0.1.6
 url: https://github.com/kochtard-png/stash-plugins
 settings:
   roots:
@@ -15,6 +15,10 @@ settings:
     displayName: Decode timeout in hours
     description: Zero or blank means no timeout. Files exceeding the limit are flagged for review.
     type: NUMBER
+  sequentialIndex:
+    displayName: Sequential index cross-check
+    description: Off by default. Enable to finish cross-checking Stash before checking media instead of running both in parallel.
+    type: BOOLEAN
   tagAfterScan:
     displayName: Apply review tags after full scan
     description: Opt-in. Uses Stash metadata only and never changes media files.

@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import sqlite3
 import unittest
 import zipfile
 
@@ -43,6 +45,10 @@ class Check(unittest.TestCase):
         self.user_tag={"id":"1","name":"Personal tag"}
         self.tags=[self.user_tag.copy()]
         self.settings={}
+        self.observe_overlap=False
+        self.overlap_seen=False
+        self.fail_index=False
+        self.block_index=None
         def file_obj(p): return {"path":str(p),"zip_file":None}
         self.scenes=[{"id":"1","files":[file_obj(self.vid/"good.mp4")],"tags":[self.user_tag.copy()]},
                      {"id":"2","files":[file_obj(self.vid/"broken.mp4")],"tags":[self.user_tag.copy()]},
@@ -66,6 +72,24 @@ class Check(unittest.TestCase):
                         "ffmpegPath":FFMPEG,"ffprobePath":FFPROBE},"plugins":{"mediaIntegrity":owner.settings}}}
                 elif "findScenes" in query or "findImages" in query:
                     kind,key,objs=("findScenes","scenes",owner.scenes) if "findScenes" in query else ("findImages","images",owner.images)
+                    if owner.observe_overlap and key=="scenes":
+                        # Hold first GraphQL response until at least one physical
+                        # check commits. A serial implementation cannot pass.
+                        until=time.monotonic()+5
+                        while time.monotonic()<until:
+                            with sqlite3.connect(owner.config/"media-integrity"/"integrity.sqlite3") as db:
+                                runs=db.execute("SELECT checked+reused FROM runs WHERE mode='quick'").fetchone()
+                            if runs and runs[0]>0:
+                                owner.overlap_seen=True
+                                break
+                            time.sleep(.02)
+                    if owner.block_index is not None and key=="scenes":
+                        owner.block_index.wait(timeout=10)
+                    if owner.fail_index and key=="images":
+                        body=json.dumps({"errors":[{"message":"simulated index failure"}]}).encode()
+                        self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers()
+                        self.wfile.write(body)
+                        return
                     criterion=v["scope"]["path"]
                     assert criterion["modifier"]=="MATCHES_REGEX"
                     assert ("scene_filter:$scope" if key=="scenes" else "image_filter:$scope") in query
@@ -92,7 +116,9 @@ class Check(unittest.TestCase):
                 else:
                     raise AssertionError(query)
                 body=json.dumps({"data":result}).encode()
-                self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+                self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers()
+                try:self.wfile.write(body)
+                except (BrokenPipeError,ConnectionResetError):pass
         self.server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Handler)
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
 
@@ -111,6 +137,72 @@ class Check(unittest.TestCase):
     def csv(self,name):
         with (self.config/"media-integrity"/name).open() as f:
             return list(csv.DictReader(f))
+
+    def test_parallel_overlap_failure_and_sequential(self):
+        self.observe_overlap=True
+        output,logs=self.run_plugin("quick")
+        self.assertTrue(self.overlap_seen,"physical checks never overlapped the index request")
+        self.assertTrue(output["index_complete"])
+        self.assertEqual(output["files"],9)
+        self.assertIn("Reconciling inventory: 1 additional indexed paths",logs)
+        progress,_=self.run_plugin("progress")
+        state=progress["scans"]["quick"]
+        self.assertEqual(state["index_progress"]["phase"],"done")
+        self.assertEqual(state["index_progress"]["processed"],7)
+        self.assertEqual(state["checked"]+state["reused"],9)
+        self.observe_overlap=False
+        self.fail_index=True
+        output,logs=self.run_plugin("quick")
+        self.assertFalse(output["index_complete"])
+        self.assertEqual(output["files"],9)
+        review,_=self.run_plugin("review",mode="quick",filter="unindexed")
+        self.assertIsNone(review["scan"]["unindexed_media"])
+        progress,_=self.run_plugin("progress")
+        self.assertEqual(progress["scans"]["quick"]["index_progress"]["phase"],"failed")
+        self.fail_index=False
+        self.settings["sequentialIndex"]=True
+        output,logs=self.run_plugin("quick")
+        self.assertTrue(output["index_complete"])
+        self.assertNotIn("running in parallel",logs)
+        self.assertEqual(output["files"],9)
+
+    def test_interrupt_parallel_and_resume(self):
+        self.block_index=threading.Event()
+        payload={"server_connection":{"Scheme":"http","Host":"127.0.0.1","Port":self.server.server_port,
+                   "Dir":str(self.config),"SessionCookie":{"Name":"session","Value":"test"}},"args":{"action":"quick"}}
+        proc=subprocess.Popen([sys.executable,str(PLUGIN)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            proc.stdin.write(json.dumps(payload));proc.stdin.close();proc.stdin=None
+            end=time.monotonic()+10
+            state=None
+            while time.monotonic()<end:
+                try:
+                    with sqlite3.connect(self.config/"media-integrity"/"integrity.sqlite3") as db:
+                        row=db.execute("SELECT state FROM scan_progress WHERE mode='quick'").fetchone()
+                        state=json.loads(row[0]) if row else None
+                    if state and state["phase"]=="waiting_index":break
+                except sqlite3.OperationalError:pass
+                time.sleep(.05)
+            self.assertIsNotNone(state)
+            self.assertEqual(state["phase"],"waiting_index")
+            self.assertEqual(state["checked"],8)
+            proc.terminate()
+            out,err=proc.communicate(timeout=10)
+            self.assertIn("Scan stopped",json.loads(out)["error"])
+        finally:
+            self.block_index.set()
+            self.block_index=None
+            if proc.poll() is None: proc.kill();proc.communicate()
+        progress,_=self.run_plugin("progress")
+        self.assertEqual(progress["scans"]["quick"]["phase"],"interrupted")
+        self.assertFalse(progress["scans"]["quick"]["active"])
+        output,logs=self.run_plugin("resume_quick_index")
+        self.assertTrue(output["index_complete"])
+        self.assertEqual(output["files"],9)
+        self.assertIn("Reusing filesystem inventory",logs)
+        progress,_=self.run_plugin("progress")
+        self.assertEqual(progress["scans"]["quick"]["reused"],8)
+        self.assertEqual(progress["scans"]["quick"]["checked"],1)
 
     def test_decode_detects_truncation_after_valid_header(self):
         intact=self.vid/"faststart.mp4"
