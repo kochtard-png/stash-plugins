@@ -1804,6 +1804,82 @@ def review_statuses(value):
         raise ValueError("Invalid result status filters")
     return sorted(set(value))
 
+def folder_prefix(key,roots):
+    """A byte-exact directory range, never a substring or a filesystem lookup."""
+    if not isinstance(key,str) or len(key)>16384 or len(key)%2 or (key and not re.fullmatch(r"[0-9a-f]+",key)):
+        raise ValueError("Invalid folder filter")
+    if not key: return None
+    raw=bytes.fromhex(key)
+    if b"\x00" in raw or not raw.startswith(b"/") or os.path.normpath(raw)!=raw:
+        raise ValueError("Invalid folder path")
+    if not any(raw==os.fsencode(root) or raw.startswith(os.fsencode(root).rstrip(b"/")+b"/") for root in roots):
+        raise ValueError("Folder is outside the current scan roots")
+    prefix=raw.rstrip(b"/")+b"/"
+    # A slash is 0x2f, so the next byte value is the exclusive upper bound.
+    return prefix,prefix[:-1]+b"0"
+
+def folder_tree(directory,args):
+    """Aggregate one directory level on demand from the current checkpoint.
+    Use the existing mode/path index; never enumerate media or materialise a
+    whole-library tree. Each response uses one read-only SQLite snapshot."""
+    mode=args.get("mode","full")
+    key=args.get("folder","")
+    page=args.get("page",1)
+    expected=args.get("run")
+    sort=args.get("sort","name")
+    if sort not in ("name","flagged","rate"): raise ValueError("Invalid folder sort")
+    if mode not in ("full","quick") or type(page) is not int or not 1<=page<=1000000:
+        raise ValueError("Invalid folder tree request")
+    limit=100
+    empty={"mode":mode,"run":None,"rows":[],"page":1,"has_more":False}
+    path=Path(directory)/"integrity.sqlite3"
+    if not path.is_file(): return empty
+    db=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=5)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        run=db.execute("SELECT run,roots FROM runs WHERE mode=?",(mode,)).fetchone()
+        if not run: return empty
+        run_id,roots=run[0],json.loads(run[1])
+        if expected is not None and expected!=run_id:
+            raise ValueError("Scan changed; refresh results before browsing folders")
+        ack_exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_ack'").fetchone()
+        ack="EXISTS(SELECT 1 FROM review_ack a WHERE "+ACK_MATCH+")" if ack_exists else "0"
+        # Constants come only from the plugin's status enum, not request data.
+        flagged="r.status IN ("+",".join("'"+s+"'" for s in sorted(FLAG))+")"
+        aggregate=("COUNT(*),COALESCE(SUM(r.size),0),COALESCE(SUM("+flagged+"),0),"
+                   "COALESCE(SUM(CASE WHEN "+flagged+" THEN CASE WHEN "+ack+" THEN 1 ELSE 0 END ELSE 0 END),0)")
+        source=" FROM records r INDEXED BY sqlite_autoindex_records_1 WHERE r.mode=? AND r.seen=? AND r.path>=? AND r.path<?"
+        def node(raw,name,values):
+            count,size,flags,reviewed,has_children=values
+            return {"key":raw.hex(),"path":display_path(raw),"name":display_path(name),
+                    "files":count,"size_bytes":size,"flagged":flags,"reviewed":reviewed,"pending":flags-reviewed,
+                    "has_children":bool(has_children)}
+        if not key:
+            rows=[]
+            for root in roots:
+                raw=os.fsencode(root)
+                low,high=folder_prefix(raw.hex(),roots)
+                rest="substr(r.path,"+str(len(low)+1)+")"
+                values=db.execute("SELECT "+aggregate+",COALESCE(MAX(instr("+rest+",x'2f')>0),0)"+source,(mode,run_id,low,high)).fetchone()
+                rows.append(node(raw,raw,values))
+            if sort=="flagged": rows.sort(key=lambda row:(-row["flagged"],row["key"]))
+            elif sort=="rate": rows.sort(key=lambda row:(-row["flagged"]/max(1,row["files"]),row["key"]))
+            return {"mode":mode,"run":run_id,"rows":rows,"page":1,"has_more":False}
+        low,high=folder_prefix(key,roots)
+        rest="substr(r.path,"+str(len(low)+1)+")"
+        slash="instr("+rest+",x'2f')"
+        child="substr("+rest+",1,"+slash+"-1)"
+        deeper="instr(substr("+rest+","+slash+"+1),x'2f')>0"
+        order={"name":"child","flagged":"4 DESC,child","rate":"1.0*SUM("+flagged+")/COUNT(*) DESC,child"}[sort]
+        sql=("SELECT "+child+" AS child,"+aggregate+",MAX("+deeper+")"+source+
+             " AND "+slash+">0 GROUP BY child ORDER BY "+order+" LIMIT ? OFFSET ?")
+        rows=db.execute(sql,(mode,run_id,low,high,limit+1,(page-1)*limit)).fetchall()
+        return {"mode":mode,"run":run_id,"rows":[node(low+name,name,values) for name,*values in rows[:limit]],
+                "page":page,"has_more":len(rows)>limit}
+    finally:
+        db.close()
+
 def bulk_review(directory,args):
     mode=args.get("mode")
     acknowledged=args.get("acknowledged")
@@ -1828,6 +1904,7 @@ def bulk_review(directory,args):
     else:
         search=args.get("search","")
         statuses=review_statuses(args.get("statuses",[]))
+        folder=args.get("folder","")
         expected=args.get("expected")
         run=args.get("run")
         if not isinstance(search,str) or len(search)>256 or type(expected) is not int or not 1<=expected<=10000 or not isinstance(run,str):
@@ -1836,9 +1913,9 @@ def bulk_review(directory,args):
     try:
         db.execute("BEGIN IMMEDIATE")
         db.execute(REVIEW_TABLE)
-        current=db.execute("SELECT run FROM runs WHERE mode=?",(mode,)).fetchone()
+        current=db.execute("SELECT run,roots FROM runs WHERE mode=?",(mode,)).fetchone()
         if not current: raise ValueError("No current results")
-        current=current[0]
+        current,roots=current[0],json.loads(current[1])
         rows=[]
         stale=0
         if action=="set_reviews":
@@ -1856,6 +1933,10 @@ def bulk_review(directory,args):
             if statuses:
                 sql+=" AND r.status IN ("+",".join("?" for _ in statuses)+")"
                 params.extend(statuses)
+            bounds=folder_prefix(folder,roots)
+            if bounds:
+                sql+=" AND r.path>=? AND r.path<?"
+                params.extend(bounds)
             if search:
                 sql+=" AND instr(lower(CAST(r.path AS TEXT)),lower(?))>0"
                 params.append(search)
@@ -1884,6 +1965,7 @@ def review_results(directory, args):
     page=args.get("page",1)
     sort=args.get("sort","path")
     group=args.get("group","")
+    folder=args.get("folder","")
     if mode not in ("full","quick"):
         raise ValueError("Invalid review mode")
     if not isinstance(selection,str) or selection not in GOOD | FLAG | {"all","review","flagged","reviewed","unindexed","dvd","timestamp","priority","tolerant_complete","tolerant_failed","tolerant_inconclusive","tolerant_pending"}:
@@ -1980,6 +2062,10 @@ def review_results(directory, args):
             params.extend(statuses)
         if hide_reviewed:
             where+=" AND NOT "+ack
+        bounds=folder_prefix(folder,json.loads(roots))
+        if bounds:
+            where+=" AND r.path>=? AND r.path<?"
+            params.extend(bounds)
         if group:
             where+=" AND "+dvd_sql+" AND dvd_group(r.path)=?"
             params.append(bytes.fromhex(group))
@@ -2050,7 +2136,7 @@ def media_worker(payload):
 def main(payload):
     args=payload.get("args") or {}
     action=args.get("action","full")
-    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review","review_media"} | set(RESUME_ACTIONS):
+    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review","review_media","folders"} | set(RESUME_ACTIONS):
         raise ValueError("Unknown task action")
     conn=payload["server_connection"]
     config_dir=conn.get("Dir") or "/config"
@@ -2061,6 +2147,8 @@ def main(payload):
         return scan_progress_results(state_dir)
     if action=="review":
         return review_results(state_dir,args)
+    if action=="folders":
+        return folder_tree(state_dir,args)
     if action=="set_review":
         return set_review(state_dir,args)
     if action in ("set_reviews","set_matching_reviews"):

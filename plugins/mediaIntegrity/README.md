@@ -297,6 +297,25 @@ The recorded status, CSV reports and optional tagging rules are unchanged.
 Acknowledging or reopening performs only a short SQLite write; no media,
 catalogue entries or tags are changed.
 
+### Expandable folder integrity summary (v0.1.17)
+
+Open **Folder integrity summary** on the results page to see each configured
+scan root and expand it one directory level at a time. Each row shows the
+number and total logical size of recorded files in that subtree, strict
+flagged findings, unreviewed findings and the flagged percentage. Sort
+siblings by name, number flagged or flagged percentage. Click a folder
+name or **Filter** to scope the existing results, status selections and
+bulk review to that exact directory and descendants, not a path substring.
+
+The tree is read-only and aggregates the current SQLite checkpoint using its
+existing path index. It does not walk the filesystem, rerun validation or
+require a database migration. Expanding a large folder may take a moment;
+child pages are limited to 100 directories. Counts are not automatically
+refreshed: use **Refresh folder counts** to reload the tree (collapsing
+expanded branches). During an incomplete scan the tree reflects only
+recorded results, not the integrity of files that have yet to be checked.
+Acknowledging a finding changes unreviewed counts, not the flagged rate.
+
 ### Clickable results filters (v0.1.16)
 
 The Files recorded, Needs review, Reviewed, All flagged, Ignored markers and
