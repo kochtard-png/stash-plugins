@@ -1,6 +1,6 @@
 name: Media Integrity Checker
 description: Configure and start checks from the Integrity page. Native Stash scan tasks use CPU-only defaults.
-version: 0.1.12
+version: 0.1.13
 url: https://github.com/kochtard-png/stash-plugins
 settings:
   roots:

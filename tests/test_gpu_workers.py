@@ -35,14 +35,19 @@ import sys,time,json,sqlite3
 from pathlib import Path
 args=sys.argv[1:]
 root=Path(__file__).parent
-if "-init_hw_device" in args: sys.exit(0)
+if "-i" in args and args[args.index("-i")+1]=="color=s=64x64": sys.exit(0)
 name=Path(args[args.index("-i")+1]).name
 method="cpu"
 if "-hwaccel" in args:
     method=args[args.index("-hwaccel")+1]
     assert args[args.index("-hwaccel_output_format")+1]==method
-    assert args[args.index("-vf")+1].startswith("hwdownload")
-    if method=="cuda": assert args[args.index("-vf")+1]=="hwdownload,format="+("p010le" if name.startswith("tenbit") else "nv12")
+    if "-pix_fmt" in args:
+        assert args[args.index("-pix_fmt")+1]=="+"+method
+        assert "-vf" not in args
+        if name.startswith("retrydownload"):
+            print("Hardware resident rejected",file=sys.stderr);sys.exit(1)
+    else:
+        assert args[args.index("-vf")+1]=="hwdownload,format="+("p010le" if name.startswith("tenbit") else "nv12")
     (root/("started-"+method)).touch()
     if name.startswith("zfallback"):
         print("Unsupported profile",file=sys.stderr);sys.exit(1)
@@ -174,6 +179,57 @@ print(json.dumps(result),flush=True)
         result=p.media_check(str(path),"video",str(self.probe),str(self.decoder),2,0,"nvidia",self.devices)
         self.assertEqual(result[0],"DECODE_OK")
         self.assertIn("No known NVDEC download format",result[1])
+
+    def test_resident_qsv_and_download_retry(self):
+        for gpu in ("intel","nvidia"):
+            path=self.add("resident.mp4")
+            settings={**self.devices,"intel_backend":"qsv","resident":True}
+            status,detail=p.media_check(str(path),"video",str(self.probe),str(self.decoder),2,0,gpu,settings)
+            self.assertEqual(status,"DECODE_OK_QSV" if gpu=="intel" else "DECODE_OK_CUDA")
+            self.assertIn("GPU-resident frames",detail)
+            path=self.add("retrydownload.mp4")
+            status,detail=p.media_check(str(path),"video",str(self.probe),str(self.decoder),2,0,gpu,settings)
+            self.assertIn("Explicit frame download",detail)
+            self.assertIn("Resident retry:",detail)
+            path=self.add("zfallback.mp4")
+            status,detail=p.media_check(str(path),"video",str(self.probe),str(self.decoder),2,0,gpu,settings)
+            self.assertEqual(status,"DECODE_OK")
+            self.assertIn("Software fallback",detail)
+        self.assertEqual(p.hardware_diagnostics(b"libva info: benign\n[decoder] corruption\n"),b"[decoder] corruption")
+
+    def test_logical_throughput_and_rolling_across_files(self):
+        # One completed file and one in progress, with an idle CPU.
+        state=dict(active=True,check_started=100,media_elapsed=60,
+                   worker_stats={"intel":{"bytes":1000,"files":1,"samples":[[130,300],[150,1000]]},
+                                 "cpu":{"bytes":600,"files":2,"samples":[[110,600]]}},
+                   gpu_active={"intel":{"started":150,"work_bytes":400,"work_samples":[[155,200],[160,400]],
+                                        "stage_started":150,"stage_samples":[[155,20],[160,40]],"done":40}})
+        p.throughput_snapshot(state,160)
+        intel=state["throughput_workers"]["intel"]
+        self.assertAlmostEqual(intel["current_bps"],40)
+        self.assertAlmostEqual(intel["recent_bps"],1100/30)
+        self.assertAlmostEqual(intel["average_bps"],1400/60)
+        self.assertAlmostEqual(state["throughput"]["average_bps"],2000/60)
+        self.assertEqual(state["throughput_workers"]["cpu"]["recent_bps"],0)
+        self.assertEqual(state["gpu_active"]["intel"]["recent_speed"],4)
+        reporter=p.WorkerProgress(self.store.directory,"full","run","intel","token",1000,"video")
+        reporter("reading",done=1000,total=1000,unit="bytes")
+        self.assertEqual(reporter.state["work_bytes"],500)
+        reporter("hardware",done=90,total=100,unit="seconds")
+        self.assertEqual(reporter.state["work_bytes"],950)
+        reporter("fallback",done=0,total=100,unit="seconds")
+        self.assertEqual(reporter.state["work_bytes"],950)
+        reporter("fallback",done=100,total=100,unit="seconds")
+        self.assertEqual(reporter.state["work_bytes"],1000)
+        self.add("test.mp4",b"1234567890")
+        self.scan(gpus=("intel",))
+        state=p.scan_progress_results(self.store.directory)["scans"]["full"]
+        self.assertEqual(state["throughput"]["work_bytes"],10)
+        self.assertEqual(state["throughput_workers"]["intel"]["files"],1)
+        self.scan(gpus=("intel",))
+        state=p.scan_progress_results(self.store.directory)["scans"]["full"]
+        self.assertEqual(state["throughput"]["work_bytes"],0)
+        self.assertEqual(state["throughput_workers"]["intel"]["files"],0)
 
     def test_worker_progress_assignment_and_fallback(self):
         reporter=p.WorkerProgress(self.store.directory,"full","run","nvidia","assignment")

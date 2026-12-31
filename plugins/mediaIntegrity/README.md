@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.12
+# Media Integrity Checker v0.1.13
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -101,6 +101,45 @@ shows the exact settings before queueing; progress shows the recorded settings
 for the run itself. The launcher disables new submissions while it detects an
 active integrity scan. Stash Settings task shortcuts remain CPU-only.
 
+## Decoder tuning and throughput (v0.1.13)
+
+Intel VAAPI now requests the exact native download format for known
+pixel formats, as NVDEC already does. Unknown formats use software fallback.
+The Intel worker can optionally use Quick Sync (QSV) instead of VAAPI, on
+the same device. Neither selection starts a second Intel worker. Select
+**Experimental GPU-resident frames** to attempt decode without frame downloads.
+This forces the hardware pixel format on the null output (no silent software
+pass). Failed attempts retry using explicit download, then software.
+GPU-resident decoding is opt-in; verify it on the actual installed driver
+before relying on it. An ordinary full check reuses compatible results;
+choose fresh to compare workers and exercise a new decoding pipeline.
+
+Each worker shows its current file average, rolling 30-second logical
+throughput and scan average. Combined figures sum worker credit over the
+same media-check interval, including individual worker idle time; index
+wait, enumeration and export are not media-check elapsed time. Idle workers
+retain their completed totals. Logical throughput is **estimated work**, not
+disk I/O: full media/ZIP checks credit half the logical file size to reading
+and half to decode/CRC progress (timestamps or expanded archive bytes).
+Quick and non-media reads credit all. Unknown-length stages credit their
+remaining size on completion. Retries retain a high-water mark rather than
+double-counting; completed flagged checks count as work, not proven-good
+bytes. Reused findings are excluded. The stage speed remains separately
+reported in media-time multiples or bytes read per second. The recent rate
+uses up to 30 seconds of timestamped samples, with bounded history across
+file boundaries. Overall estimates account for slower active workers; once
+all remaining files are assigned, ETA uses the slowest final stage, or is
+unavailable if progress cannot yet be estimated. No extra disk reads or
+inventory walk are required.
+
+For a local hardware smoke test (temporary synthetic clips, no library
+access or file modifications), run `python3 hardware-smoke.py` from the
+installed plugin directory when other media workloads are idle. This checks
+known-good, damaged-packet and truncated clips against software and both
+hardware paths on each available GPU. It is a limited smoke test, not a proof
+that hardware decoders detect every corruption. Leave experimental mode off
+until the result has been reviewed.
+
 ## Independent video workers (v0.1.12)
 
 Select CPU, Intel and NVIDIA independently in the Integrity launch form.
@@ -168,11 +207,11 @@ also handling non-video files and the separate Stash index worker. The
 parent alone commits media results. Hardware decoder failures, unsupported
 profiles or timeouts fall back to software; each attempt has the configured
 timeout. All bytes are still read, audio uses software, and video files
-with multiple video streams or attached pictures use software. Hardware
+with multiple video streams or attached pictures use software. By default hardware
 frame download is required for an accelerated result and may itself limit
-throughput. An assigned device in progress is not a live utilization meter;
+throughput; v0.1.13 adds an experimental resident mode. An assigned device in progress is not a live utilization meter;
 software fallback may be running on that worker. Hardware-only passes
-(DECODE_OK_VAAPI / DECODE_OK_CUDA) are distinct from strict software passes,
+(DECODE_OK_VAAPI / DECODE_OK_CUDA / DECODE_OK_QSV) are distinct from strict software passes,
 do not apply Passed tags or clear existing tags, and can be reused on later
 accelerated scans. CPU-only scans recheck hardware-only passes. Unchanged
 software passes are reusable in any mode. Fresh full scans ignore cached

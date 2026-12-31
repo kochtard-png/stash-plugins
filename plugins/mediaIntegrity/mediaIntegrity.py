@@ -31,7 +31,7 @@ VIDEOS = set("mkv mp4 m4v mov avi wmv asf mpg mpeg m2v m2ts mts ts vob webm flv 
 IMAGES = set("jpg jpeg jpe jfif png apng gif webp bmp dib tif tiff heic heif hif avif jxl jp2 j2k jpf jpx ico pcx tga ppm pgm pbm pnm pam dng cr2 cr3 nef arw raf orf rw2 sr2 pef raw psd xcf svg svgz exr hdr".split())
 AUDIO = set("mp3 m4a aac flac ogg opus wav wma aiff aif alac ac3 eac3 dts mka ape".split())
 ARCHIVES = {"zip", "cbz"}
-GPU_OK = {"DECODE_OK_VAAPI", "DECODE_OK_CUDA"}
+GPU_OK = {"DECODE_OK_VAAPI", "DECODE_OK_CUDA", "DECODE_OK_QSV"}
 GOOD = {"DECODE_OK", "ARCHIVE_CRC_OK", "READ_OK_UNVERIFIED", "IGNORED_MARKER"} | GPU_OK
 INDEX_MODES = {"full","archive","scenes","none"}
 # The original four values remain compatible with older queued/native tasks.
@@ -247,39 +247,121 @@ def ignored_marker(path, kind, size, patterns):
 
 
 def gpu_input(gpu, devices):
+    if gpu=="intel" and devices.get("intel_backend")=="qsv":
+        return ["-init_hw_device",f"qsv=integrity:hw,child_device={devices[gpu]}",
+                "-hwaccel","qsv","-hwaccel_device","integrity","-hwaccel_output_format","qsv"]
     method="vaapi" if gpu=="intel" else "cuda"
     return ["-hwaccel",method,"-hwaccel_device",devices[gpu],"-hwaccel_output_format",method]
 
 
-def gpu_available(ffmpeg, gpu, device):
-    method="vaapi" if gpu=="intel" else "cuda"
+def hardware_diagnostics(stderr):
+    # libva prints informational driver initialisation even at FFmpeg error level.
+    # Retain every non-informational line; never suppress decoder errors.
+    return b"\n".join(line for line in stderr.splitlines() if not line.strip().startswith(b"libva info:")).strip()
+
+def gpu_available(ffmpeg, gpu, device, intel_backend="vaapi"):
+    method="qsv" if gpu=="intel" and intel_backend=="qsv" else "vaapi" if gpu=="intel" else "cuda"
+    spec=f"qsv=integrity:hw,child_device={device}" if method=="qsv" else f"{method}=integrity:{device}"
     try:
         r=command([ffmpeg,"-nostdin","-hide_banner","-loglevel","error",
-            "-init_hw_device",f"{method}=integrity:{device}","-f","lavfi","-i","color=s=64x64",
+            "-init_hw_device",spec,"-f","lavfi","-i","color=s=64x64",
             "-frames:v","1","-f","null","-"],30)
-        return (r.returncode==0 and not r.stderr.strip(),errtext(r))
+        return (r.returncode==0 and not hardware_diagnostics(r.stderr),errtext(r))
     except (OSError,subprocess.TimeoutExpired) as exc:
         return False,clean(exc)
 
+
+# Throughput is logical file-work credit, not physical I/O. Full media and
+# archive checks credit half to the read and half to decode/CRC. Retries
+# cannot earn the same bytes twice; complete files count once even if flagged.
+def add_sample(samples,clock,value):
+    if samples and clock<samples[-1][0]:
+        return
+    if len(samples)>1 and int(clock)==int(samples[-1][0]):
+        samples[-1]=[clock,value]
+    else:
+        samples.append([clock,value])
+    while len(samples)>2 and samples[1][0]<clock-31:
+        del samples[0]
+
+def recent_rate(samples,end,value,start):
+    if end<=start:
+        return None
+    cutoff=max(start,end-30)
+    prior=[start,0]
+    for t,v in [*samples,[end,value]]:
+        if t>=cutoff:
+            baseline=prior[1]+(v-prior[1])*(cutoff-prior[0])/max(t-prior[0],1e-9) if t>prior[0] else v
+            return max(0,(value-baseline)/(end-cutoff)) if end>cutoff else None
+        prior=[t,v]
+    return 0
+
+def throughput_snapshot(state,end):
+    stats=state.get("worker_stats")
+    if stats is None or not state.get("check_started"):
+        return
+    live={**state.get("gpu_active",{})}
+    for slot in ("cpu","cpu_video","archive"):
+        if state.get(slot+"_active"):
+            live[slot]=state[slot+"_active"]
+    elapsed=state.get("media_elapsed",0)
+    start=state["check_started"]
+    by_worker={}
+    for slot in dict.fromkeys([*stats,*live]):
+        data=stats.get(slot,{})
+        job=live.get(slot)
+        completed=data.get("bytes",0)
+        samples=[*data.get("samples",[])]
+        partial=0
+        current=None
+        if job and state["active"]:
+            partial=job.get("work_bytes",0)
+            add_sample(samples,job["started"],completed)
+            for t,v in job.get("work_samples",[]):
+                add_sample(samples,t,completed+v)
+            current=partial/max(end-job["started"],.001)
+            if job.get("stage_samples") and job.get("stage_started") is not None and job.get("done") is not None:
+                job["recent_speed"]=recent_rate(job["stage_samples"],end,job["done"],job["stage_started"])
+        credit=completed+partial
+        by_worker[slot]=dict(files=data.get("files",0),bytes=completed,work_bytes=credit,
+            current_bps=current,recent_bps=recent_rate(samples,end,credit,start) if state["active"] else None,
+            average_bps=credit/elapsed if elapsed>0 else None)
+    state["throughput_workers"]=by_worker
+    state["throughput"]={k:sum(v[k] or 0 for v in by_worker.values()) if by_worker else 0
+        for k in ("current_bps","recent_bps","average_bps","work_bytes")}
+    if elapsed<=0: state["throughput"]["average_bps"]=None
+    if not state["active"]:
+        state["throughput"]["recent_bps"]=None
+        state["throughput"]["current_bps"]=None
 
 # Small atomic snapshots live beside the database; workers never write SQLite.
 # The run/assignment identifier prevents a previous file's progress appearing
 # under the next file. Small files avoid writes until they take noticeable time.
 class WorkerProgress:
-    def __init__(self,directory,mode,run,slot,token):
+    def __init__(self,directory,mode,run,slot,token,size=0,kind="other"):
         self.path=Path(directory)/(mode+"-worker-"+slot+".json")
         self.state={"run":run,"token":token}
         self.last=0
         self.created=time.monotonic()
+        self.size=size
+        self.two_pass=mode=="full" and kind!="other"
+        self.state.update(work_bytes=0,work_samples=[],stage_samples=[])
 
     def __call__(self,stage,done=None,total=None,unit=None,method=None,reason=None,speed=None):
         clock=time.monotonic()
-        changed=self.state.get("stage")!=stage
+        changed=self.state.get("stage")!=stage or (done==0 and (self.state.get("done") or 0)>0)
         if changed:
-            self.state.update(stage=stage,stage_started=time.time(),done=None,total=None,unit=None,method=None,speed=None)
+            self.state.update(stage=stage,stage_started=time.time(),done=None,total=None,unit=None,method=None,speed=None,stage_samples=[])
         # Keep the original hardware failure visible throughout CPU fallback.
         self.state.update(done=done,total=total,unit=unit,method=method,speed=speed)
         if reason: self.state["reason"]=clean(reason,500)
+        wall=time.time()
+        fraction=max(0,min(1,done/total)) if done is not None and total and total>0 else 0
+        credit=self.size*(fraction*(.5 if self.two_pass else 1) if stage=="reading" else .5+.5*fraction if self.two_pass else 0)
+        self.state["work_bytes"]=max(self.state["work_bytes"],int(credit))
+        if done is not None:
+            add_sample(self.state["stage_samples"],wall,done)
+        add_sample(self.state["work_samples"],wall,self.state["work_bytes"])
         if clock-self.created<1 and not reason: return
         if not changed and clock-self.last<1 and not reason: return
         self.last=clock
@@ -319,6 +401,7 @@ def decode_command(args,timeout,report=None,media_duration=None):
     start=time.monotonic()
     maximum={"frame":0,"out_time_us":0}
     stderr=bytearray()
+    overflow=False
     buffer=b""
     speed=None
     with subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
@@ -355,6 +438,7 @@ def decode_command(args,timeout,report=None,media_duration=None):
                                 parse(buffer);buffer=b""
                             continue
                         if key.data=="stderr":
+                            if len(stderr)+len(data)>8192: overflow=True
                             if len(stderr)<8192: stderr.extend(data[:8192-len(stderr)])
                             # Do not overlook a diagnostic following excessive whitespace.
                             if data.strip() and not stderr.strip():
@@ -363,6 +447,7 @@ def decode_command(args,timeout,report=None,media_duration=None):
                             lines=(buffer+data).split(b"\n")
                             buffer=lines.pop()[-16384:]
                             for line in lines: parse(line)
+            if overflow: stderr[-32:]=b"\n[diagnostics truncated]\n"
             return proc.wait(),bytes(stderr),maximum
         except BaseException:
             if proc.poll() is None: proc.kill()
@@ -401,22 +486,24 @@ def media_check(path, kind, ffprobe, ffmpeg, threads, timeout, gpu=None, devices
         media_duration=float(info.get("format",{}).get("duration",0))
         if not math.isfinite(media_duration) or media_duration<=0: media_duration=None
     except (TypeError,ValueError): media_duration=None
-    def decode(accel=None,fallback=None):
+    def decode(accel=None,fallback=None,resident=False,retry_reason=None):
         stage="hardware" if accel else "fallback" if fallback else "software"
-        method=accel or "cpu"
-        if reporter: reporter(stage,done=0,total=media_duration,unit="seconds",method=method,reason=fallback)
+        method=("qsv" if accel=="intel" and devices.get("intel_backend")=="qsv" else accel) or "cpu"
+        if reporter: reporter(stage,done=0,total=media_duration,unit="seconds",method=method,reason=fallback or retry_reason)
         hw=gpu_input(accel,devices) if accel else []
-        # hwdownload requires actual hardware frames; it fails rather than
-        # silently accepting a software decoder. Format negotiation can fail
-        # on unusual profiles, which are retried using the software path.
-        if accel=="nvidia":
+        # Exact native format avoids expensive auto-negotiation. The opt-in
+        # resident path forces hardware pixel format and disables auto conversion.
+        if accel and resident:
+            fmt="qsv" if method=="qsv" else "vaapi" if accel=="intel" else "cuda"
+            filters=["-c:v","wrapped_avframe","-pix_fmt","+"+fmt]
+        elif accel:
             pixel=videos[0].get("pix_fmt")
             native=NVDEC_DOWNLOAD.get(pixel)
             if native is None:
-                return "UNSUPPORTED_MEDIA","No known NVDEC download format for "+str(pixel)
+                return "UNSUPPORTED_MEDIA","No known "+("NVDEC" if accel=="nvidia" else "Intel")+" download format for "+str(pixel)
             filters=["-vf","hwdownload,format="+native]
         else:
-            filters=["-vf","hwdownload,format=nv12|p010le|p016le|yuv420p|yuv444p|yuv444p16le"] if accel else []
+            filters=[]
         def update(decoded,total,speed):
             if reporter: reporter(stage,done=decoded,total=total,unit="seconds",method=method,speed=speed)
         try:
@@ -427,6 +514,7 @@ def media_check(path, kind, ffprobe, ffmpeg, threads, timeout, gpu=None, devices
                 "-progress","pipe:1","-f","null","-"],timeout or None,update,media_duration)
         except subprocess.TimeoutExpired:
             return "DECODE_TIMEOUT","Decode exceeded configured time limit"
+        errors=hardware_diagnostics(errors) if accel else errors
         if code or errors.strip():
             detail=clean(errors.decode("utf-8","replace")) or f"Exit code {code}"
             return ("UNSUPPORTED_MEDIA" if unsupported(detail) else "DECODE_REVIEW"),detail
@@ -445,9 +533,18 @@ def media_check(path, kind, ffprobe, ffmpeg, threads, timeout, gpu=None, devices
             pass
         return "DECODE_OK","All bytes read; FFmpeg decoded available video/audio/image streams"
     if gpu and eligible:
-        status,detail=decode(gpu)
+        resident=bool(devices.get("resident"))
+        status,detail=decode(gpu,resident=resident)
+        resident_error=None
+        if resident and status!="DECODE_OK":
+            resident_error=detail
+            status,detail=decode(gpu,retry_reason="GPU-resident attempt failed: "+clean(resident_error,300))
+            resident=False
         if status=="DECODE_OK":
-            return ("DECODE_OK_VAAPI" if gpu=="intel" else "DECODE_OK_CUDA"),detail+" using "+("Intel VAAPI" if gpu=="intel" else "NVIDIA CUDA/NVDEC")+" for video; not software-equivalent"
+            qsv=gpu=="intel" and devices.get("intel_backend")=="qsv"
+            name="Intel QSV" if qsv else "Intel VAAPI" if gpu=="intel" else "NVIDIA CUDA/NVDEC"
+            code="DECODE_OK_QSV" if qsv else "DECODE_OK_VAAPI" if gpu=="intel" else "DECODE_OK_CUDA"
+            return code,detail+" using "+name+" for video; not software-equivalent"+(" | GPU-resident frames" if resident else " | Explicit frame download")+((" | Resident retry: "+clean(resident_error,500)) if resident_error else "")
         # GPU/driver/codec errors are not proof of damaged media.
         cpu_status,cpu_detail=decode(fallback=detail)
         return cpu_status,cpu_detail+" | Software fallback from "+gpu+": "+clean(detail,500)
@@ -724,10 +821,30 @@ def scan_progress_results(directory):
                     state["cpu_video_active"]=worker_progress_snapshot(directory,mode,run,"cpu_video",state["cpu_video_active"])
                 if state.get("cpu_active"):
                     state["cpu_active"]=worker_progress_snapshot(directory,mode,run,"cpu",state["cpu_active"])
+            throughput_snapshot(state,end)
             state["eta_seconds"]=None
             if active and state["phase"]=="checking" and remaining is not None and processed>=10 and state["check_elapsed"]>=30:
                 # File-count estimate; reused results and varying file sizes can skew it.
-                state["eta_seconds"]=round(remaining*state["check_elapsed"]/processed)
+                state["eta_seconds"]=round(remaining*state["media_elapsed"]/processed)
+            if active and state["phase"]=="checking":
+                jobs=[*state.get("gpu_active",{}).values(),*[state[k] for k in ("cpu_active","cpu_video_active","archive_active") if state.get(k)]]
+                estimates=[]
+                final_stages=0
+                for job in jobs:
+                    rate=job.get("recent_speed")
+                    if rate is None:
+                        rate=job.get("speed") if job.get("unit")=="seconds" else None
+                    if rate and rate>0 and job.get("total") is not None and job.get("done") is not None:
+                        estimates.append(max(0,job["total"]-job["done"])/rate)
+                        if job.get("stage") in ("hardware","software","fallback","archive") or (job.get("stage")=="reading" and (mode=="quick" or job.get("kind")=="other")):
+                            final_stages+=1
+                if jobs and remaining is not None and remaining<=len(jobs):
+                    # Tail of the scan: every remaining file is already assigned.
+                    # Never predict completion from file count when one is stalled
+                    # or still in its initial readability pass.
+                    state["eta_seconds"]=round(max(estimates)) if final_stages==len(jobs) else None
+                elif estimates:
+                    state["eta_seconds"]=max(state["eta_seconds"] or 0,round(max(estimates)))
             if index_exists:
                 idx=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
                 if idx:
@@ -1029,7 +1146,8 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
     video_workers=tuple("cpu" if slot=="cpu_video" else slot for slot in video_slots) or (("cpu",) if mode=="full" else ())
     telemetry.update(inventory_reused=skip_files,index_reused=skip_index,parallel_index=parallel,index_mode=index_mode,action=action,roots=roots,
                      gpu_mode=list(gpus),gpu_requested=list(requested_gpus),gpu_active={},cpu_video_active=None,
-                     video_requested=list(video_requested),video_workers=list(video_workers),archive_worker=archive_worker,archive_active=None,decoder_counts={})
+                     video_requested=list(video_requested),video_workers=list(video_workers),archive_worker=archive_worker,archive_active=None,decoder_counts={},
+                     intel_backend=(devices or {}).get("intel_backend","vaapi"),resident=bool((devices or {}).get("resident")))
     db.commit()
     log("Scan roots: " + "; ".join(roots))
     progress(0)
@@ -1060,12 +1178,28 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
         resolved_roots=[(root,os.path.realpath(root)) for root in roots]
         progress_floor=0.05
         counts=collections.Counter()
+        worker_stats={slot:dict(bytes=0,files=0,samples=[]) for slot in ("cpu",*video_slots,*(("archive",) if archive_worker else ()))}
+        telemetry.update(worker_stats=worker_stats)
+        db.commit()
+        def record_work(slot,st,started=None,job=None):
+            slot=slot or "cpu"
+            data=worker_stats.setdefault(slot,dict(bytes=0,files=0,samples=[]))
+            completed=data["bytes"]
+            end=time.time()
+            if started is not None:
+                add_sample(data["samples"],started,completed)
+            if job:
+                for t,v in job.get("work_samples",[]):
+                    add_sample(data["samples"],t,completed+v)
+            data["bytes"]+=st.st_size if st else 0
+            data["files"]+=1
+            add_sample(data["samples"],end,data["bytes"])
         def publish():
-            active={gpu:{"path":display_path(job[1]),"size":job[2].st_size,"started":job[3],"token":job[4]} for gpu,job in pending.items()}
+            active={gpu:{"path":display_path(job[1]),"size":job[2].st_size,"started":job[3],"token":job[4],"kind":classify(job[1])} for gpu,job in pending.items()}
             telemetry.update(gpu_active={slot:job for slot,job in active.items() if slot in ("intel","nvidia")},
                              cpu_video_active=active.get("cpu_video"),archive_active=active.get("archive"),
-                             cpu_active=active.get("cpu"),decoder_counts=dict(counts))
-        def commit_result(raw,st,status,detail,reuse=False,slot=None):
+                             cpu_active=active.get("cpu"),decoder_counts=dict(counts),worker_stats=worker_stats)
+        def commit_result(raw,st,status,detail,reuse=False,slot=None,started=None,job=None):
             nonlocal checked,reused,flagged,checked_bytes,reused_bytes,last
             if reuse:
                 store.mark_reused(mode,raw,run,commit=False);reused+=1;reused_bytes+=st.st_size
@@ -1077,8 +1211,9 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                     except OSError:
                         status,detail="CHANGED","File disappeared during validation"
                 store.put(mode,raw,st,status,detail,run,commit=False);checked+=1;checked_bytes+=st.st_size if st else 0
+                record_work(slot,st,started,job)
                 if status in GPU_OK:
-                    counts["intel" if status=="DECODE_OK_VAAPI" else "nvidia"]+=1
+                    counts["nvidia" if status=="DECODE_OK_CUDA" else "intel"]+=1
                 elif "Software fallback from " in detail:
                     counts["fallback"]+=1
                 elif status=="DECODE_OK":
@@ -1100,7 +1235,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                 last=t
 
         def collect(gpu):
-            proc,raw,st,_,_=pending[gpu]
+            proc,raw,st,started,token=pending[gpu]
             out,_=proc.communicate()
             del pending[gpu]
             if proc.returncode:
@@ -1109,7 +1244,8 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                 status,detail=json.loads(out)
             except (ValueError,TypeError):
                 raise RuntimeError("Invalid media worker result; resume to retry unfinished files") from None
-            commit_result(raw,st,status,detail,slot=gpu)
+            job=worker_progress_snapshot(store.directory,mode,run,gpu,{"token":token}) if time.time()-started>=1 else None
+            commit_result(raw,st,status,detail,slot=gpu,started=started,job=job)
 
         def prepare(raw):
             path=os.fsdecode(raw)
@@ -1159,11 +1295,11 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
             token=str(time.time_ns())
             started=time.time()
             telemetry.update(current=display_path(raw),current_size=st.st_size,current_started=started,
-                             cpu_active={"path":display_path(raw),"size":st.st_size,"started":started,"token":token})
+                             cpu_active={"path":display_path(raw),"size":st.st_size,"started":started,"token":token,"kind":kind})
             db.commit()
-            reporter=WorkerProgress(store.directory,mode,run,"cpu",token)
+            reporter=WorkerProgress(store.directory,mode,run,"cpu",token,st.st_size,kind)
             status,detail=inspect(path,st,kind,mode,ffprobe,ffmpeg,threads,timeout,None,None,patterns,reporter)
-            commit_result(raw,st,status,detail)
+            commit_result(raw,st,status,detail,started=started,job=reporter.state)
 
         def harvest():
             for slot in list(pending):
@@ -1654,7 +1790,7 @@ def media_worker(payload):
     st=os.lstat(path)
     if not stat.S_ISREG(st.st_mode) or tuple(payload["signature"])!=signature(st):
         return "CHANGED","File changed before worker started"
-    reporter=WorkerProgress(*payload["telemetry"]) if payload.get("telemetry") else None
+    reporter=WorkerProgress(*payload["telemetry"],st.st_size,kind) if payload.get("telemetry") else None
     return inspect(path,st,kind,mode,ffprobe,ffmpeg,threads,timeout,gpu,devices,patterns,reporter)
 
 
@@ -1703,11 +1839,18 @@ def main(payload):
             raise ValueError("Invalid decoder selection")
         devices={"intel":str(settings.get("intelDevice") or "/dev/dri/renderD128"),
                  "nvidia":str(settings.get("nvidiaDevice") or "0")}
+        intel_backend=args.get("intel_backend","vaapi")
+        if intel_backend not in ("vaapi","qsv"):
+            raise ValueError("Invalid Intel backend")
+        resident=args.get("resident",False)
+        if not isinstance(resident,bool):
+            raise ValueError("Resident decode selection must be boolean")
+        devices.update(intel_backend=intel_backend,resident=resident)
         selected=VIDEO_MODES[gpu_mode] if ffmpeg else ()
         requested=tuple(slot for slot in selected if slot!="cpu")
         gpus=[]
         for gpu in requested:
-            ok,detail=gpu_available(ffmpeg,gpu,devices[gpu])
+            ok,detail=gpu_available(ffmpeg,gpu,devices[gpu],intel_backend)
             if ok:
                 gpus.append(gpu);log("Hardware decoder available: "+gpu)
             else:

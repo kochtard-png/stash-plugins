@@ -132,6 +132,21 @@ assert.match(flatten(worker),/2.00 GB/);
 assert.match(flatten(worker),/50.0%/);
 assert.match(flatten(worker),/Invalid output format/);
 assert.equal(nodes(worker,"progress")[0].props.value,50);
+const perfView=progressNode.tag({...progressNode.props,snapshot:{...live,scans:{full:{...live.scans.full,
+  intel_backend:"qsv",resident:true,gpu_requested:["intel"],gpu_mode:["intel"],
+  throughput:{current_bps:1000000,recent_bps:2000000,average_bps:3000000,work_bytes:5000000},
+  throughput_workers:{intel:{files:2,bytes:4000000,current_bps:null,recent_bps:2000000,average_bps:3000000}}}}}});
+assert.match(flatten(perfView),/Combined worker throughput/);
+assert.match(flatten(perfView),/2.0 MB\/s/);
+const idleNode=(function find(v){if(!v||typeof v!=="object")return null;if(Array.isArray(v))return v.map(find).find(Boolean);if(typeof v.tag==="function"&&v.tag.name==="WorkerPanel")return v;return find(v.children);})(perfView);
+assert.match(flatten(idleNode.tag(idleNode.props)),/Intel QSV.*Idle/);
+assert.match(flatten(idleNode.tag(idleNode.props)),/Scan avg/);
+const qsvView=tree([...base,"path","",false,"",null,"","fresh","all",false,"","","archive",50,"",[],null,"",true,"qsv",true]);
+assert.ok(nodes(qsvView,"select").find(n=>n.props["aria-label"]==="Intel backend"));
+assert.ok(nodes(qsvView,"input").find(n=>n.props["aria-label"]==="Experimental GPU-resident frames").props.checked);
+nodes(qsvView,"button").find(b=>flatten(b)==="Queue check").props.onClick();
+assert.equal(request.variables.args.intel_backend,"qsv");
+assert.equal(request.variables.args.resident,true);
 const bulkData={...data,scan:{...data.scan,run:"run-1"}};
 const bulkView=tree(["full","review","","",1,0,bulkData,false,"","path","",false,"",null,"","full","cpu",false,"","","archive",100,"",[{key:"abcd",token:"token"}],{ack:true,all:false,count:1}]);
 const confirm=nodes(bulkView,"button").find(b=>flatten(b)==="Confirm");

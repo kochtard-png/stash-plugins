@@ -26,7 +26,7 @@
   const discoveryNames={refresh:"Refresh both (recommended)",saved:"Reuse both saved snapshots",index:"Reuse file inventory; refresh Stash index",files:"Refresh file inventory; reuse Stash index"};
   const decoderSelections={cpu:["cpu"],intel:["intel"],nvidia:["nvidia"],both:["intel","nvidia"],
     cpu_intel:["cpu","intel"],cpu_nvidia:["cpu","nvidia"],all:["cpu","intel","nvidia"]};
-  const decoderHelp={cpu:"Video and audio are decoded in software on the CPU.",intel:"Use Intel VAAPI for video. Unsupported or failed hardware decodes fall back to CPU.",
+  const decoderHelp={cpu:"Video and audio are decoded in software on the CPU.",intel:"Use the selected Intel backend for video. Unsupported or failed hardware decodes fall back to CPU.",
     nvidia:"Use NVIDIA NVDEC for video. Unsupported or failed hardware decodes fall back to CPU.",
     both:"Use Intel and NVIDIA together, up to one video file per GPU. Unsupported or failed hardware decodes fall back to CPU.",
     cpu_intel:"Use separate CPU and Intel video workers.",cpu_nvidia:"Use separate CPU and NVIDIA video workers.",
@@ -39,20 +39,21 @@
   const requestedDecoder=state=>Array.isArray(state.video_requested)?selectedNames(state.video_requested):!Array.isArray(state.gpu_requested)?"Not recorded":state.gpu_requested.length?state.gpu_requested.map(decoderName).join(" + "):"CPU only";
   const fmt = new Intl.NumberFormat();
   const labels = {
-    DECODE_OK:"Decoded successfully — software", DECODE_OK_VAAPI:"Decoded successfully — Intel", DECODE_OK_CUDA:"Decoded successfully — NVIDIA", IGNORED_MARKER:"Ignored empty marker", ARCHIVE_CRC_OK:"Archive CRC passed",
+    DECODE_OK:"Decoded successfully — software", DECODE_OK_VAAPI:"Decoded successfully — Intel", DECODE_OK_CUDA:"Decoded successfully — NVIDIA", DECODE_OK_QSV:"Decoded successfully — Intel QSV", IGNORED_MARKER:"Ignored empty marker", ARCHIVE_CRC_OK:"Archive CRC passed",
     READ_OK_UNVERIFIED:"Readable, not decoded", ZERO_BYTES:"Empty file",
     UNREADABLE:"Unreadable", PROBE_REVIEW:"Probe error — review",
     DECODE_REVIEW:"Decode error — review", UNSUPPORTED_MEDIA:"Unsupported media",
     DECODE_TIMEOUT:"Decode timeout", CHANGED:"Changed during check",
     STAT_ERROR:"Filesystem error", MISSING:"Missing file", ARCHIVE_REVIEW:"Archive error — review"
   };
-  const good = new Set(["DECODE_OK","DECODE_OK_VAAPI","DECODE_OK_CUDA","ARCHIVE_CRC_OK","READ_OK_UNVERIFIED","IGNORED_MARKER"]);
+  const good = new Set(["DECODE_OK","DECODE_OK_VAAPI","DECODE_OK_CUDA","DECODE_OK_QSV","ARCHIVE_CRC_OK","READ_OK_UNVERIFIED","IGNORED_MARKER"]);
   const label = value => labels[value] || value;
   const num = value => fmt.format(value ?? 0);
   const bytes = value => value == null ? "—" : value < 1e3 ? value+" B"
     : value < 1e6 ? (value/1e3).toFixed(1)+" KB"
     : value < 1e9 ? (value/1e6).toFixed(1)+" MB"
     : value < 1e12 ? (value/1e9).toFixed(2)+" GB" : (value/1e12).toFixed(2)+" TB";
+  const bps = value => value == null || !Number.isFinite(value) ? "—" : bytes(Math.round(value))+"/s";
   const btn = (title, onClick, disabled=false, extra={}) =>
     h("button",{type:"button",className:"btn btn-secondary",onClick,disabled,...extra},title);
   const tile = (title,value,kind="") => h("div",{className:"mi-tile "+kind},
@@ -69,26 +70,35 @@
   const phases={inventory:"Discovering files",index:"Cross-checking Stash index",checking:"Checking files",waiting_index:"Physical checks finished — waiting for Stash index",
     export:"Exporting reports",done:"Scan complete",incomplete:"Finished — incomplete coverage",interrupted:"Interrupted — resume to continue",legacy:"Previous scan"};
   const workerStages={reading:"Reading file",probing:"Probing media",hardware:"Hardware decoding",software:"Software decoding",fallback:"CPU fallback",archive:"Validating archive CRC"};
-  function WorkerPanel({slot,job,serverTime,active}) {
+  function WorkerPanel({slot,job,serverTime,active,stats,intelBackend}) {
+    const title=slot==="cpu"?"CPU media worker":slot==="cpu_video"?"CPU video worker":slot==="archive"?"ZIP-priority worker":slot==="intel"&&intelBackend==="qsv"?"Intel QSV":gpuNames[slot];
+    const throughput=stats?h("div",{className:"mi-worker-stats"},
+      tile("File avg",bps(stats.current_bps)),tile("Last 30s",bps(stats.recent_bps)),tile("Scan avg",bps(stats.average_bps))):null;
+    if(!job)return h("div",{className:"mi-worker mi-worker-"+slot},
+      h("div",{className:"mi-progress-phase"},h("strong",null,title),h("span",{className:"mi-status mi-neutral"},active?"Idle":"Finished")),
+      h("small",null,num(stats?.files)+" newly checked · "+bytes(stats?.bytes)),throughput);
     const stage=job.stage;
     const progressKnown=Number.isFinite(job.total)&&job.total>0&&Number.isFinite(job.done);
     const percent=progressKnown?100*Math.min(1,Math.max(0,job.done/job.total)):null;
     const fileElapsed=job.started?duration((active?serverTime:job.updated??job.started)-job.started):"—";
     const stageElapsed=job.stage_started&&job.updated?Math.max(0,job.updated-job.stage_started):null;
     const rate=job.unit==="seconds"?job.speed:job.unit==="bytes"&&stageElapsed>0&&job.done>0?job.done/stageElapsed:null;
-    const eta=progressKnown&&Number.isFinite(rate)&&rate>0?duration(Math.max(0,job.total-job.done)/rate):"—";
+    const recent=job.recent_speed??rate;
+    const eta=progressKnown&&Number.isFinite(recent)&&recent>0?duration(Math.max(0,job.total-job.done)/recent):"—";
     const progressLabel=job.unit==="bytes"?(stage==="archive"?"Uncompressed bytes: ":"Bytes read: ")+bytes(job.done)+" / "+bytes(job.total):job.unit==="seconds"?"Decoded timestamp: "+duration(job.done)+" / "+duration(job.total):null;
     return h("div",{className:"mi-worker mi-worker-"+slot},
       h("div",{className:"mi-progress-phase"},
-        h("strong",null,slot==="cpu"?"CPU media worker":slot==="cpu_video"?"CPU video worker":slot==="archive"?"ZIP-priority worker":gpuNames[slot]),
+        h("strong",null,title),
         h("span",{className:"mi-status "+(stage==="fallback"?"mi-review":stage==="hardware"?"mi-good":"mi-neutral")},active?(workerStages[stage]||"Starting — awaiting telemetry"):"Last assigned")),
       h("div",{className:"mi-worker-path"},job.path),
       h("div",{className:"mi-progress-phase"},h("small",null,"File size: "+bytes(job.size)),percent!==null?h("strong",null,percent.toFixed(1)+"%"):null),
       active?h("progress",{className:"mi-scan-bar",max:100,...(percent===null?{}:{value:percent}),"aria-label":(slot==="cpu"?"CPU media":slot==="cpu_video"?"CPU video":slot==="archive"?"ZIP-priority":gpuNames[slot])+" file stage progress"}):null,
       progressLabel?h("small",null,progressLabel):null,
       h("div",{className:"mi-worker-stats"},
-        tile("File elapsed",fileElapsed),tile("Stage speed",rate>0?(job.unit==="seconds"?rate.toFixed(1)+"×":bytes(rate)+"/s"):"—"),tile("Stage ETA",eta)),
-      job.reason?h("details",{className:"mi-worker-reason"},h("summary",null,"CPU fallback reason"),h("div",null,job.reason)):null);
+        tile("File elapsed",fileElapsed),tile("Stage avg",rate>0?(job.unit==="seconds"?rate.toFixed(1)+"×":bps(rate)):"—"),tile("Stage ETA",eta),
+        tile("Stage last 30s",recent!=null?(job.unit==="seconds"?recent.toFixed(1)+"×":bps(recent)):"—")),
+      throughput,h("small",null,stats?num(stats.files)+" newly checked · "+bytes(stats.bytes):""),
+      job.reason?h("details",{className:"mi-worker-reason"},h("summary",null,stage==="fallback"?"CPU fallback reason":"Decoder retry reason"),h("div",null,job.reason)):null);
   }
   function ProgressPanel({snapshot,mode,error,onSwitch}) {
     const state=snapshot?.scans?.[mode];
@@ -107,6 +117,8 @@
     const scope=state?.index_mode??"full";
     const indexPercent=indexDone?100:indexKnown?(index.kind_total===0?100:Math.min(100,100*(indexCounts[index.kind]??0)/index.kind_total)):null;
     const provisional=state?.parallel_index&&!state?.reconciling;
+    const activeJobs={...state?.gpu_active,cpu:state?.cpu_active,cpu_video:state?.cpu_video_active,archive:state?.archive_active};
+    const workerSlots=[...new Set([...Object.keys(state?.throughput_workers??{}),...Object.keys(activeJobs).filter(slot=>activeJobs[slot])])];
     const legacy=state?.phase==="legacy";
     const phase=legacy?(state.complete?"Scan complete (previous version)":"Incomplete checkpoint (previous version)"):phases[state?.phase];
     return h("section",{className:"mi-progress-panel","aria-label":"Live scan progress"},
@@ -122,6 +134,8 @@
           h("div",null,actionNames[state.action]??(mode==="full"?"Full — exact task not recorded":"Quick — exact task not recorded")),
           h("div",null,"Video decoder requested: "+(mode==="quick"?"Not applicable — readability only":requestedDecoder(state))),
           mode==="full"&&state.video_workers?.length?h("div",null,"Available video workers: "+selectedNames(state.video_workers)+" ("+state.video_workers.length+")"):null,
+          state.gpu_requested?.includes("intel")?h("div",null,"Intel backend: "+(state.intel_backend==="qsv"?"QSV":"VAAPI")):null,
+          state.gpu_requested?.length?h("div",null,"GPU frame mode: "+(state.resident?"Experimental GPU-resident; download fallback":"Explicit frame download")):null,
           state.archive_worker?h("div",null,"ZIP-priority CPU worker enabled — assists video when archive work is exhausted."):null,
           h("div",null,"Stash cross-check: "+(state.index_mode?indexNames[scope]:"Not recorded")),
           state.roots?.length?h("div",null,"Scan roots: "+state.roots.join("; ")):null),
@@ -145,18 +159,22 @@
         state.current&&!state.cpu_active?h("div",{className:"mi-current"},h("small",null,state.phase==="inventory"?"Enumerating folder":state.active?"Current media file":"Last recorded media path"),
           h("div",null,state.current),state.current_size!=null?h("small",null,bytes(state.current_size)+(state.current_started&&state.active?" · "+duration(snapshot.server_time-state.current_started)+" on this file":"")):null):null,
         (state.gpu_requested?.length||state.video_workers?.length)?h("div",{className:"mi-current"},
-          h("strong",null,"Video acceleration: "+(state.gpu_mode?.length?state.gpu_mode.map(g=>gpuNames[g]).join(" + "):state.gpu_requested?.length?"Software fallback":"CPU only")),
+          h("strong",null,"Video acceleration: "+(state.gpu_mode?.length?state.gpu_mode.map(g=>g==="intel"&&state.intel_backend==="qsv"?"Intel QSV":gpuNames[g]).join(" + "):state.gpu_requested?.length?"Software fallback":"CPU only")),
           (state.gpu_requested??[]).filter(g=>!state.gpu_mode?.includes(g)).length?h("div",null,"Unavailable: "+state.gpu_requested.filter(g=>!state.gpu_mode?.includes(g)).map(g=>gpuNames[g]).join(", ")):null,
           h("div",null,"New successful direct decodes — Intel: "+num(state.decoder_counts?.intel)+" · NVIDIA: "+num(state.decoder_counts?.nvidia)+" · CPU video: "+num(state.decoder_counts?.cpu_video)+" · Other software: "+num(state.decoder_counts?.software)+" · CPU fallback checks completed: "+num(state.decoder_counts?.fallback)),
           state.archive_worker?h("div",null,"ZIP-priority worker — CRC passes: "+num(state.decoder_counts?.archive_crc)+" · Video assists: "+num(state.decoder_counts?.archive_video)):null,
           state.gpu_requested?.length?h("small",null,"Hardware-only passes are not strict software verification."):null):null,
-        (Object.keys(state.gpu_active??{}).length||state.cpu_video_active||state.archive_active||state.cpu_active)?h("div",{className:"mi-workers"},
-          ...Object.entries(state.gpu_active??{}).map(([gpu,job])=>h(WorkerPanel,{key:gpu,slot:gpu,job,serverTime:snapshot.server_time,active:state.active})),
-          state.cpu_video_active?h(WorkerPanel,{key:"cpu_video",slot:"cpu_video",job:state.cpu_video_active,serverTime:snapshot.server_time,active:state.active}):null,
-          state.archive_active?h(WorkerPanel,{key:"archive",slot:"archive",job:state.archive_active,serverTime:snapshot.server_time,active:state.active}):null,
-          state.cpu_active?h(WorkerPanel,{key:"cpu",slot:"cpu",job:state.cpu_active,serverTime:snapshot.server_time,active:state.active}):null):null,
+        state.throughput?h("div",{className:"mi-current"},
+          h("strong",null,"Combined worker throughput"),
+          h("div",{className:"mi-progress-stats"},tile("Active file averages",bps(state.throughput.current_bps)),
+            tile("Last 30s",bps(state.throughput.recent_bps)),tile("Scan average",bps(state.throughput.average_bps)),
+            tile("Logical work credited",bytes(state.throughput.work_bytes))),
+          h("small",null,"Estimated logical file work, not disk I/O. Reused results excluded. Scan averages include worker idle time.")):null,
+        workerSlots.length?h("div",{className:"mi-workers"},
+          ...workerSlots.map(slot=>h(WorkerPanel,{key:slot,slot,job:activeJobs[slot],serverTime:snapshot.server_time,active:state.active,
+            stats:state.throughput_workers?.[slot],intelBackend:state.intel_backend}))):null,
         h("small",{className:"mi-progress-note"},legacy?"Detailed live progress is available from the next scan; existing results are unchanged.":
-          "Progress counts files, including reused results. Size is the logical size of completed files, not disk I/O. ETA is approximate and appears after 10 files and 30 seconds of checking."),
+          "File count includes reused results. Logical throughput credits read and validation stages once per file, including flagged checks. Recent rates use up to 30 seconds. ETA is approximate and accounts for active stage estimates."),
         h("div",{className:"mi-index-scope"},h("strong",null,"Stash index cross-check"),h("small",null,indexNames[scope])),
         index?h("div",{className:"mi-index-progress"},
           h("div",{className:"mi-progress-phase"},h("span",null,"Index progress"),
@@ -206,6 +224,8 @@
     const [bulkConfirm,setBulkConfirm]=useState(null);
     const [bulkMessage,setBulkMessage]=useState("");
     const [archiveWorker,setArchiveWorker]=useState(false);
+    const [intelBackend,setIntelBackend]=useState("vaapi");
+    const [resident,setResident]=useState(false);
     const maintenance=scanAction==="reclassify_markers";
     const fullAction=!maintenance&&!scanAction.includes("quick");
     const reuse=scanAction!=="fresh"&&scanAction!=="retry";
@@ -222,15 +242,15 @@
       if(choice)setGpuMode(choice);
     };
     const useArchiveWorker=fullAction&&archiveWorker;
-    const selectionSummary=maintenance?actionNames[scanAction]:actionNames[scanAction]+" · "+(fullAction?gpuNames[chosenDecoder]:"No video decoding")+" · "+indexNames[indexMode]+(useArchiveWorker?" · ZIP-priority worker":"");
+    const selectionSummary=maintenance?actionNames[scanAction]:actionNames[scanAction]+" · "+(fullAction?gpuNames[chosenDecoder].replace("Intel VAAPI",intelBackend==="qsv"?"Intel QSV":"Intel VAAPI"):"No video decoding")+" · "+indexNames[indexMode]+(fullAction&&decoderSlots.includes("intel")?" · Intel "+intelBackend.toUpperCase():"")+(fullAction&&resident&&decoderSlots.some(s=>s!=="cpu")?" · Experimental GPU-resident":"")+(useArchiveWorker?" · ZIP-priority worker":"");
     const submitScan=async()=>{
       if(submitting||scanRunning)return;
       setSubmitting(true);setSubmitMessage("");setSubmitError("");
       try {
         const actionName=actionNames[scanAction];
         const gpu=fullAction?gpuMode:"cpu";
-        const description="Media Integrity Checker: "+actionName+(scanAction!=="reclassify_markers"?" ("+(fullAction?gpuNames[gpu]:"No video decoding")+"; "+indexNames[indexMode]+(useArchiveWorker?"; ZIP-priority worker":"")+")":"");
-        const result=await client.mutate({mutation:queueTask,variables:{args:{action:scanAction,gpu_mode:gpu,index_mode:indexMode,archive_worker:useArchiveWorker},description}});
+        const description="Media Integrity Checker: "+actionName+(scanAction!=="reclassify_markers"?" ("+(fullAction?gpuNames[gpu].replace("Intel VAAPI",intelBackend==="qsv"?"Intel QSV":"Intel VAAPI")+(decoderSlots.includes("intel")?" / "+intelBackend.toUpperCase():"")+(resident&&decoderSlots.some(s=>s!=="cpu")?" / GPU-resident":""):"No video decoding")+"; "+indexNames[indexMode]+(useArchiveWorker?"; ZIP-priority worker":"")+")":"");
+        const result=await client.mutate({mutation:queueTask,variables:{args:{action:scanAction,gpu_mode:gpu,index_mode:indexMode,archive_worker:useArchiveWorker,intel_backend:fullAction?intelBackend:"vaapi",resident:fullAction&&resident&&decoderSlots.some(s=>s!=="cpu")},description}});
         const id=result.data?.runPluginTask;
         if(id==null||id==="")throw new Error("Stash did not return a task ID");
         setSubmitMessage("Last submitted — Stash job "+id+": "+selectionSummary+".");
@@ -326,6 +346,10 @@
           h("div",{className:"mi-decoder-options"},...["cpu","intel","nvidia"].map(slot=>h("label",{key:slot},
             h("input",{type:"checkbox",checked:decoderSlots.includes(slot),disabled:decoderSlots.length===1&&decoderSlots.includes(slot),onChange:e=>toggleDecoder(slot,e.target.checked),"aria-label":decoderName(slot)+" video worker"}),
             decoderName(slot)))),
+          decoderSlots.includes("intel")?h("label",null,"Intel backend",h("select",{className:"form-control",value:intelBackend,onChange:e=>setIntelBackend(e.target.value),"aria-label":"Intel backend"},
+            h("option",{value:"vaapi"},"VAAPI (default)"),h("option",{value:"qsv"},"Quick Sync (QSV)"))):null,
+          decoderSlots.some(s=>s!=="cpu")?h("div",{className:"mi-decoder-options"},h("label",null,h("input",{type:"checkbox",checked:resident,onChange:e=>setResident(e.target.checked),"aria-label":"Experimental GPU-resident frames"}),"Experimental GPU-resident frames")):null,
+          fullAction&&resident&&decoderSlots.some(s=>s!=="cpu")?h("small",null,"Hardware frames stay on the GPU; failed attempts retry with explicit download, then CPU. Not yet validated on your hardware."):null,
           h("small",null,decoderSlots.length+" video worker"+(decoderSlots.length===1?"":"s")+" selected"),
           h("div",{className:"mi-decoder-options mi-archive-option"},h("label",null,
             h("input",{type:"checkbox",checked:archiveWorker,onChange:e=>setArchiveWorker(e.target.checked),"aria-label":"ZIP-priority CPU worker"}),"ZIP-priority CPU worker")),
