@@ -868,7 +868,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
     db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?,0,0,0,0,0,0)",
                (mode,run,json.dumps(roots),now()))
     telemetry=ScanProgress(db,mode,run)
-    telemetry.update(inventory_reused=skip_files,index_reused=skip_index,parallel_index=parallel,index_mode=index_mode,
+    telemetry.update(inventory_reused=skip_files,index_reused=skip_index,parallel_index=parallel,index_mode=index_mode,action=action,roots=roots,
                      gpu_mode=list(gpus),gpu_requested=list(gpus if requested is None else requested),gpu_active={},decoder_counts={})
     db.commit()
     log("Scan roots: " + "; ".join(roots))

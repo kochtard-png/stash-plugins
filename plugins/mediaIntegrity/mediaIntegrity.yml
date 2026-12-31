@@ -1,6 +1,6 @@
 name: Media Integrity Checker
-description: Read and decode media files to find corruption with resumable history and optional Stash review tags.
-version: 0.1.9
+description: Configure and start checks from the Integrity page. Native Stash scan tasks use CPU-only defaults.
+version: 0.1.10
 url: https://github.com/kochtard-png/stash-plugins
 settings:
   roots:
@@ -87,7 +87,7 @@ tasks:
     defaultArgs:
       action: retry
   - name: Fresh full integrity check
-    description: Force full validation even for previously checked unchanged files.
+    description: CPU-only shortcut. Force full validation even for previously checked unchanged files. Use Integrity to select GPUs.
     defaultArgs:
       action: fresh
   - name: Apply integrity review tags

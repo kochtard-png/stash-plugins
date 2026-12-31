@@ -15,14 +15,19 @@
   const queueTask = gql`mutation IntegritySubmit($args: Map, $description: String) {
     runPluginTask(plugin_id: "mediaIntegrity", description: $description, args_map: $args)
   }`;
-  const scanActions = [
-    ["full","Full integrity check"],["resume_full","Full — fast resume"],
-    ["resume_full_index","Full — reuse inventory, refresh index"],["resume_full_files","Full — refresh inventory, reuse index"],
-    ["retry","Retry flagged full files"],["fresh","Fresh full check"],
-    ["quick","Quick readability check"],["resume_quick","Quick — fast resume"],
-    ["resume_quick_index","Quick — reuse inventory, refresh index"],["resume_quick_files","Quick — refresh inventory, reuse index"],
-    ["reclassify_markers","Reclassify existing empty markers"]
-  ];
+  const actionNames = {
+    full:"Full — reuse previous results",fresh:"Full — recheck all files",retry:"Full — retry flagged files",
+    quick:"Quick — reuse previous results",resume_full:"Full — resume saved inventory and index",
+    resume_quick:"Quick — resume saved inventory and index",
+    resume_full_index:"Full — reuse inventory, refresh index",resume_quick_index:"Quick — reuse inventory, refresh index",
+    resume_full_files:"Full — refresh inventory, reuse index",resume_quick_files:"Quick — refresh inventory, reuse index",
+    reclassify_markers:"Reclassify existing empty markers"
+  };
+  const discoveryNames={refresh:"Refresh both (recommended)",saved:"Reuse both saved snapshots",index:"Reuse file inventory; refresh Stash index",files:"Refresh file inventory; reuse Stash index"};
+  const decoderHelp={cpu:"Video and audio are decoded in software on the CPU.",intel:"Use Intel VAAPI for video. Unsupported or failed hardware decodes fall back to CPU.",
+    nvidia:"Use NVIDIA NVDEC for video. Unsupported or failed hardware decodes fall back to CPU.",
+    both:"Use Intel and NVIDIA together, up to one video file per GPU. Unsupported or failed hardware decodes fall back to CPU."};
+  const requestedDecoder=state=>!Array.isArray(state.gpu_requested)?"Not recorded":state.gpu_requested.length?state.gpu_requested.map(g=>gpuNames[g]||g).join(" + "):"CPU only";
   const indexNames={archive:"Archive-aware — physical Stash files",full:"Full — scene/image objects",scenes:"Scenes only",none:"Filesystem only — no Stash index"};
   const gpuNames={intel:"Intel VAAPI",nvidia:"NVIDIA NVDEC",cpu:"CPU only",both:"Intel + NVIDIA"};
   const fmt = new Intl.NumberFormat();
@@ -83,6 +88,12 @@
       otherActive?h("div",{className:"mi-other-scan"},h("span",null,(other==="quick"?"Quick readability":"Full integrity")+" scan is running."),btn("View running scan",()=>onSwitch(other))):null,
       !state?h("p",null,snapshot?"No scan has been started for this mode.":"Waiting for progress…"):
       h(React.Fragment,null,
+        h("div",{className:"mi-run-config"},
+          h("strong",null,state.active?"Running check settings":"Last check settings"),
+          h("div",null,actionNames[state.action]??(mode==="full"?"Full — exact task not recorded":"Quick — exact task not recorded")),
+          h("div",null,"Video decoder requested: "+(mode==="quick"?"Not applicable — readability only":requestedDecoder(state))),
+          h("div",null,"Stash cross-check: "+(state.index_mode?indexNames[scope]:"Not recorded")),
+          state.roots?.length?h("div",null,"Scan roots: "+state.roots.join("; ")):null),
         h("h4",{className:"mi-media-heading"},"Media file checks"),
         h("div",{className:"mi-progress-phase"},h("strong",null,state.reconciling&&state.phase==="checking"?"Reconciling indexed-only files":phase||"Unknown phase"),
           percentage!==null?h("strong",null,percentage.toFixed(1)+"%"+(provisional?" of physical inventory":"")):null),
@@ -99,6 +110,7 @@
           tile("Flagged",state.flagged==null?"—":num(state.flagged),state.flagged?"mi-warn-tile":""),
           tile("Newly checked file size",bytes(state.checked_bytes)),tile("Reused file size",bytes(state.reused_bytes)),
           tile("Elapsed (scan)",duration(state.elapsed)),tile("Media elapsed",duration(state.media_elapsed)),tile("Media ETA",duration(state.eta_seconds))), 
+        processed>0&&state.checked===0?h("p",{className:"mi-progress-note"},"All "+num(state.reused)+" processed files used saved results. No new media checks or video decoding have taken place."):null,
         state.current?h("div",{className:"mi-current"},h("small",null,state.phase==="inventory"?"Enumerating folder":state.active?"Current media file":"Last recorded media path"),
           h("div",null,state.current),state.current_size!=null?h("small",null,bytes(state.current_size)+(state.current_started&&state.active?" · "+duration(snapshot.server_time-state.current_started)+" on this file":"")):null):null,
         state.gpu_requested?.length?h("div",{className:"mi-current"},
@@ -157,17 +169,26 @@
     const [selected,setSelected]=useState([]);
     const [bulkConfirm,setBulkConfirm]=useState(null);
     const [bulkMessage,setBulkMessage]=useState("");
-    const fullAction=scanAction!=="reclassify_markers"&&!scanAction.includes("quick");
+    const maintenance=scanAction==="reclassify_markers";
+    const fullAction=!maintenance&&!scanAction.includes("quick");
+    const reuse=scanAction!=="fresh"&&scanAction!=="retry";
+    const checkType=maintenance?"maintenance":fullAction?"full":"quick";
+    const discovery=scanAction.endsWith("_index")?"index":scanAction.endsWith("_files")?"files":scanAction.startsWith("resume_")?"saved":"refresh";
+    const discoveryLabel=d=>indexMode==="none"?(d==="saved"||d==="index"?"Reuse file inventory (no Stash index)":"Refresh file inventory (no Stash index)"):discoveryNames[d];
+    const scanRunning=Boolean(live?.scans?.full?.active || live?.scans?.quick?.active);
+    const chosenDecoder=fullAction?gpuMode:"cpu";
+    const selectionSummary=maintenance?actionNames[scanAction]:actionNames[scanAction]+" · "+(fullAction?gpuNames[chosenDecoder]:"No video decoding")+" · "+indexNames[indexMode];
     const submitScan=async()=>{
+      if(submitting||scanRunning)return;
       setSubmitting(true);setSubmitMessage("");setSubmitError("");
       try {
-        const actionName=scanActions.find(([a])=>a===scanAction)[1];
+        const actionName=actionNames[scanAction];
         const gpu=fullAction?gpuMode:"cpu";
-        const description="Media Integrity Checker: "+actionName+(scanAction!=="reclassify_markers"?" ("+gpuNames[gpu]+"; "+indexNames[indexMode]+")":"");
+        const description="Media Integrity Checker: "+actionName+(scanAction!=="reclassify_markers"?" ("+(fullAction?gpuNames[gpu]:"No video decoding")+"; "+indexNames[indexMode]+")":"");
         const result=await client.mutate({mutation:queueTask,variables:{args:{action:scanAction,gpu_mode:gpu,index_mode:indexMode},description}});
         const id=result.data?.runPluginTask;
         if(id==null||id==="")throw new Error("Stash did not return a task ID");
-        setSubmitMessage("Queued in Stash (job "+id+").");
+        setSubmitMessage("Last submitted — Stash job "+id+": "+selectionSummary+".");
         if(scanAction!=="reclassify_markers")switchMode(fullAction?"full":"quick");
       }catch(err){setSubmitError(err.message||"Unable to queue check");}
       finally{setSubmitting(false);}
@@ -244,22 +265,43 @@
     const changeFilter=e=>{setFilter(e.target.value);setGroup("");setPage(1);};
     const applySearch=e=>{e.preventDefault();setSearch(draft.trim());setPage(1);};
     const launch=h("section",{className:"mi-progress-panel mi-launch"},
-      h("h3",null,"Submit a check"),
+      h("h3",null,"Start a check"),
+      h("p",{className:"mi-launch-intro"},"Choose your options below, then queue once. No need to start a task from Stash Settings first."),
       h("div",{className:"mi-controls"},
-        h("label",null,"Task",h("select",{className:"form-control",value:scanAction,onChange:e=>{setScanAction(e.target.value);setSubmitMessage("");}},
-          scanActions.map(([value,title])=>h("option",{key:value,value},title)))),
-        h("label",null,"Video decoder for this run",h("select",{className:"form-control",value:fullAction?gpuMode:"cpu",disabled:!fullAction,onChange:e=>setGpuMode(e.target.value)},
-          Object.entries(gpuNames).map(([value,title])=>h("option",{key:value,value},title)))),
-        h("label",null,"Stash cross-check",h("select",{className:"form-control",value:indexMode,disabled:scanAction==="reclassify_markers",onChange:e=>setIndexMode(e.target.value)},
-          Object.entries(indexNames).map(([value,title])=>h("option",{key:value,value},title)))),
-        btn(submitting?"Submitting…":"Queue check",submitScan,submitting)),
-      scanAction!=="reclassify_markers"?h("small",{className:"mi-progress-note"},indexMode==="archive"?"One record per physical Stash file; excludes ZIP members and skips object-level tags/links.":indexMode==="none"?"No Stash associations or indexed-only missing paths will be checked.":indexMode==="scenes"?"Only Stash scenes are cross-checked; other associations are unknown.":"Full scene and image associations, including archived members."):null,
-      (scanAction==="resume_full"||scanAction==="resume_quick"||scanAction.endsWith("_files"))&&indexMode!=="none"?h("small",{className:"mi-progress-note"},"Reusing an index requires a completed snapshot of the same cross-check mode. To change mode, choose reuse inventory, refresh index."):null,
-      h("small",null,fullAction?"Both GPUs: up to two video files in parallel. Software fallback is automatic; images/audio use software. Existing compatible results are reused unless a fresh check is selected.":"No GPU needed for this task."),
+        h("label",null,"Check type",h("select",{className:"form-control",value:checkType,onChange:e=>setScanAction(e.target.value==="maintenance"?"reclassify_markers":e.target.value)},
+          h("option",{value:"full"},"Full — read and decode media"),
+          h("option",{value:"quick"},"Quick — read files only"),
+          h("option",{value:"maintenance"},"Maintenance — reclassify markers"))),
+        !maintenance?h("label",null,"Previous results",h("select",{className:"form-control",value:reuse?"reuse":scanAction,disabled:!fullAction,onChange:e=>setScanAction(e.target.value==="reuse"?checkType:e.target.value)},
+          h("option",{value:"reuse"},"Reuse unchanged results"),
+          fullAction?h("option",{value:"fresh"},"Recheck every file (fresh)"):null,
+          fullAction?h("option",{value:"retry"},"Recheck flagged and changed files"):null)):null,
+        fullAction?h("label",null,"Video decoder",h("select",{className:"form-control",value:gpuMode,onChange:e=>setGpuMode(e.target.value)},
+          Object.entries(gpuNames).map(([value,title])=>h("option",{key:value,value},title)))):null,
+        !maintenance?h("label",null,"Stash cross-check",h("select",{className:"form-control",value:indexMode,onChange:e=> {setIndexMode(e.target.value);if(e.target.value==="none"&&reuse&&!maintenance)setScanAction(discovery==="saved"||discovery==="index"?"resume_"+checkType+"_index":checkType);}},
+          Object.entries(indexNames).map(([value,title])=>h("option",{key:value,value},title)))):null),
+      h("div",{className:"mi-launch-help"},
+        maintenance?"Updates existing empty marker findings without reading media.":fullAction?"Full: reads every byte and decodes supported media to find errors.":"Quick: reads every byte to find unreadable files; does not validate video or image content.",
+        !maintenance?h("div",null,scanAction==="fresh"?"Fresh: ignore cached results and check every file again.":scanAction==="retry"?"Retry: recheck flagged, new and changed files; reuse unchanged passing results.":"Reuse: check new, changed or unfinished files; keep compatible saved results."):null,
+        fullAction?h("div",null,decoderHelp[gpuMode]+" Images and audio use software."):null,
+        !maintenance?h("div",null,indexMode==="archive"?"Archive-aware: one record per physical Stash file; excludes ZIP members and object-level tags/links.":indexMode==="none"?"Filesystem only: no Stash associations or indexed-only missing paths will be checked.":indexMode==="scenes"?"Scenes only: cross-check Stash scenes, not images.":"Full index: cross-check scene and image associations, including archived members."):null),
+      !maintenance?h("details",{className:"mi-discovery",open:discovery!=="refresh"?true:undefined},
+        h("summary",null,"Advanced: discovery / resume options"),
+        h("label",null,"File inventory and Stash index",h("select",{className:"form-control",value:discovery,disabled:!reuse,onChange:e=>{
+          const d=e.target.value;
+          setScanAction(d==="refresh"?checkType:"resume_"+checkType+(d==="saved"?"":"_"+d));
+        }},Object.entries(discoveryNames).filter(([value])=>indexMode!=="none"||value==="refresh"||value==="index"||value===discovery).map(([value])=>h("option",{key:value,value},discoveryLabel(value))))),
+        h("small",null,!reuse?"Fresh and retry checks refresh discovery.":indexMode==="none"?"Refresh inventory discovers new files. Reuse inventory skips enumeration; new files may be missed.":"Refresh both discovers new files and updates Stash associations. Reuse snapshots to skip expensive discovery stages; newly added files or changed associations may be missed."),
+        (discovery==="saved"||discovery==="files")&&indexMode!=="none"?h("small",null,"A completed index snapshot for this same cross-check mode is required. To change mode, choose refresh Stash index."):null):null,
+      h("div",{className:"mi-launch-summary"},
+        h("div",null,h("strong",null,"Will queue"),h("div",null,selectionSummary),
+          !maintenance?h("small",null,"Discovery: "+discoveryLabel(discovery)):null),
+        btn(submitting?"Submitting…":"Queue check",submitScan,submitting||scanRunning)),
+      scanRunning?h("p",{role:"status",className:"mi-progress-error"},"An integrity check is already running. Wait for it to finish or stop it in the Stash task queue before submitting another."):null,
       submitMessage?h("p",{role:"status"},submitMessage):null,
       submitError?h("p",{role:"alert",className:"mi-progress-error"},submitError):null);
     const controls=h("div",{className:"mi-controls"},
-      h("label",null,"Scan",h("select",{className:"form-control",value:mode,onChange:changeMode},
+      h("label",null,"View results for",h("select",{className:"form-control",value:mode,onChange:changeMode},
         h("option",{value:"full"},"Full integrity check"),h("option",{value:"quick"},"Quick readability check"))),
       h("label",null,"Show",h("select",{className:"form-control",value:filter,onChange:changeFilter},
         h("option",{value:"review"},"Needs review"),h("option",{value:"flagged"},"All flagged"),h("option",{value:"reviewed"},"Reviewed"),
@@ -365,8 +407,8 @@
   }
   api.register.route(route,Results);
   api.patch.before("MainNavBar.UtilityItems",props=>[{children:h(React.Fragment,null,props.children,
-    h(NavLink,{className:"nav-utility mi-nav",to:route,title:"Media integrity results","aria-label":"Media integrity results"},
+    h(NavLink,{className:"nav-utility mi-nav",to:route,title:"Start checks and review integrity results","aria-label":"Start checks and review integrity results"},
       h("span",{className:"btn minimal d-flex align-items-center h-100"},"Integrity")))}]);
   api.patch.before("SettingsToolsSection",props=>[{children:h(React.Fragment,null,props.children,
-    h("div",{className:"mi-settings-link"},h(Link,{to:route,className:"btn btn-secondary"},"Media integrity results")))}]);
+    h("div",{className:"mi-settings-link"},h(Link,{to:route,className:"btn btn-secondary"},"Open Media Integrity Checker (configure and start checks)")))}]);
 })();

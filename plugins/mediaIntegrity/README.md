@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.9
+# Media Integrity Checker v0.1.10
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -88,9 +88,22 @@ checking is interrupted. A failed index does not discard physical results,
 but indexed associations are treated as incomplete. The index worker and
 decoder are stopped when their parent task terminates on Linux.
 
+## Starting checks (v0.1.10)
+
+Open **Integrity** in the navigation and configure the check there, then
+click **Queue check** once. Quick reads bytes without decoding; Full also
+decodes supported media. Full can reuse compatible saved findings (default),
+recheck every file (fresh), or retry flagged/new/changed files. Discovery is
+refreshed by default. Advanced discovery options allow reusing the filesystem
+inventory, the Stash index, or both when a compatible snapshot exists.
+The decoder and cross-check choices are independent. The submission summary
+shows the exact settings before queueing; progress shows the recorded settings
+for the run itself. The launcher disables new submissions while it detects an
+active integrity scan. Stash Settings task shortcuts remain CPU-only.
+
 ## Per-run hardware decoding and empty markers (v0.1.7)
 
-Use **Integrity → Submit a check** to queue any scan or resume mode with
+Use **Integrity → Start a check** to queue any scan or resume mode with
 CPU only, Intel VAAPI, NVIDIA CUDA/NVDEC, or both. The selection is captured
 in the submitted task, not a global preference. Quick readability scans do
 not use GPUs. Existing Stash Settings → Tasks buttons still use software.
@@ -130,7 +143,7 @@ not delete, change or acknowledge files. Existing inventories remain intact.
 
 ## Select cross-check coverage per run (v0.1.8)
 
-The **Integrity → Submit a check** panel defaults to **Archive-aware — physical
+The **Integrity → Start a check** panel defaults to **Archive-aware — physical
 Stash files**. This uses Stash v0.32's `findFiles` API with
 `FileFilterType.zip_file: {modifier: IS_NULL}` at the database level, scoped
 to the configured scan roots. Only physical file records are fetched, including
