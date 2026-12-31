@@ -69,6 +69,7 @@ assert.match(flatten(progressView),/\/data\/test.mp4/);
 assert.equal(nodes(progressView,"progress")[0].props.value,50);
 const parallelView=progressNode.tag({...progressNode.props,snapshot:{...live,scans:{full:{...live.scans.full,parallel_index:true,index_progress:{phase:"running",kind:"image",kind_total:100,counts:{scene:10,image:25},processed:35,elapsed:42,eta_seconds:126}}}}});
 assert.match(flatten(parallelView),/Stash index cross-check/);
+assert.ok(flatten(parallelView).indexOf("Current media file")<flatten(parallelView).indexOf("Stash index cross-check"));
 assert.match(flatten(parallelView),/50.0% of physical inventory/);
 assert.equal(nodes(parallelView,"progress")[1].props.value,25);
 const cachedView=progressNode.tag({...progressNode.props,snapshot:{...live,scans:{full:{...live.scans.full,inventory_reused:true,index_reused:true,inventory_at:"2026-12-30T00:00:00Z",index_at:"2026-12-30T01:00:00Z"}}}});

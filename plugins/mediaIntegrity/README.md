@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.8
+# Media Integrity Checker v0.1.9
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -230,6 +230,8 @@ running. A scan-specific OS lock distinguishes active and interrupted runs.
 Older scans have no detailed progress; their existing results remain intact.
 If upgrading while a scan is running, wait until that scan stops or finishes,
 then resume with the new version to populate the panel.
+
+From v0.1.9, current media paths and assigned GPU workers appear directly under media progress, above the separate Stash index section.
 
 Progress refresh does not reload the results table or discard expanded details.
 Refresh results manually when you want to see additional findings. The view reads only committed SQLite

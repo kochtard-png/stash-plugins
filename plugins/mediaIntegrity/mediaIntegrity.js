@@ -83,6 +83,7 @@
       otherActive?h("div",{className:"mi-other-scan"},h("span",null,(other==="quick"?"Quick readability":"Full integrity")+" scan is running."),btn("View running scan",()=>onSwitch(other))):null,
       !state?h("p",null,snapshot?"No scan has been started for this mode.":"Waiting for progress…"):
       h(React.Fragment,null,
+        h("h4",{className:"mi-media-heading"},"Media file checks"),
         h("div",{className:"mi-progress-phase"},h("strong",null,state.reconciling&&state.phase==="checking"?"Reconciling indexed-only files":phase||"Unknown phase"),
           percentage!==null?h("strong",null,percentage.toFixed(1)+"%"+(provisional?" of physical inventory":"")):null),
         state.inventory_reused||state.index_reused?h("div",{className:"mi-current"},
@@ -98,9 +99,19 @@
           tile("Flagged",state.flagged==null?"—":num(state.flagged),state.flagged?"mi-warn-tile":""),
           tile("Newly checked file size",bytes(state.checked_bytes)),tile("Reused file size",bytes(state.reused_bytes)),
           tile("Elapsed (scan)",duration(state.elapsed)),tile("Media elapsed",duration(state.media_elapsed)),tile("Media ETA",duration(state.eta_seconds))), 
-        h("small",{className:"mi-progress-note"},"Stash cross-check: "+indexNames[scope]),
+        state.current?h("div",{className:"mi-current"},h("small",null,state.phase==="inventory"?"Enumerating folder":state.active?"Current media file":"Last recorded media path"),
+          h("div",null,state.current),state.current_size!=null?h("small",null,bytes(state.current_size)+(state.current_started&&state.active?" · "+duration(snapshot.server_time-state.current_started)+" on this file":"")):null):null,
+        state.gpu_requested?.length?h("div",{className:"mi-current"},
+          h("strong",null,"Video acceleration: "+(state.gpu_mode?.length?state.gpu_mode.map(g=>gpuNames[g]).join(" + "):"Software fallback")),
+          state.gpu_requested.filter(g=>!state.gpu_mode?.includes(g)).length?h("div",null,"Unavailable: "+state.gpu_requested.filter(g=>!state.gpu_mode?.includes(g)).map(g=>gpuNames[g]).join(", ")):null,
+          h("div",null,"New successful decodes — Intel: "+num(state.decoder_counts?.intel)+" · NVIDIA: "+num(state.decoder_counts?.nvidia)+" · Software: "+num(state.decoder_counts?.software)+" · Fallback attempts completed: "+num(state.decoder_counts?.fallback)),
+          ...Object.entries(state.gpu_active??{}).map(([gpu,job])=>h("div",{key:gpu},gpuNames[gpu]+": "+(state.active?"Checking ":"Last active ")+job.path)),
+          h("small",null,"Hardware-only passes are not strict software verification.")):null,
+        h("small",{className:"mi-progress-note"},legacy?"Detailed live progress is available from the next scan; existing results are unchanged.":
+          "Progress counts files, including reused results. Size is the logical size of completed files, not disk I/O. ETA is approximate and appears after 10 files and 30 seconds of checking."),
+        h("div",{className:"mi-index-scope"},h("strong",null,"Stash index cross-check"),h("small",null,indexNames[scope])),
         index?h("div",{className:"mi-index-progress"},
-          h("div",{className:"mi-progress-phase"},h("strong",null,"Stash index cross-check"),
+          h("div",{className:"mi-progress-phase"},h("span",null,"Index progress"),
             h("span",{className:"mi-status "+(indexDone?"mi-good":"mi-neutral")},({running:"Running",done:"Complete",failed:"Incomplete — failed",interrupted:"Interrupted"})[index.phase]||index.phase)),
           h("div",{className:"mi-progress-phase"},h("span",null,indexDone?"All queried entries":(indexType[index.kind]??index.kind)+" · "+num(indexCounts[index.kind])+(indexKnown?" / "+num(index.kind_total):" entries")),
             indexPercent!==null?h("strong",null,indexPercent.toFixed(1)+"%"):null),
@@ -116,17 +127,7 @@
             index.indexed_only_paths!=null?tile("Indexed paths absent from inventory",num(index.indexed_only_paths)):null,
             tile("Index elapsed",duration(index.elapsed)),tile("Current type ETA",duration(index.eta_seconds))),
           h("small",{className:"mi-progress-note"},scope==="archive"?"Physical Stash file records only; ZIP member objects are excluded. File records do not imply a scene or image association.":"Index progress counts Stash objects, not files. Indexed-only paths are checked after the physical pass.")):null,
-        state.gpu_requested?.length?h("div",{className:"mi-current"},
-          h("strong",null,"Video acceleration: "+(state.gpu_mode?.length?state.gpu_mode.map(g=>gpuNames[g]).join(" + "):"Software fallback")),
-          state.gpu_requested.filter(g=>!state.gpu_mode?.includes(g)).length?h("div",null,"Unavailable: "+state.gpu_requested.filter(g=>!state.gpu_mode?.includes(g)).map(g=>gpuNames[g]).join(", ")):null,
-          h("div",null,"New successful decodes — Intel: "+num(state.decoder_counts?.intel)+" · NVIDIA: "+num(state.decoder_counts?.nvidia)+" · Software: "+num(state.decoder_counts?.software)+" · Fallback attempts completed: "+num(state.decoder_counts?.fallback)),
-          ...Object.entries(state.gpu_active??{}).map(([gpu,job])=>h("div",{key:gpu},gpuNames[gpu]+": "+(state.active?"Checking ":"Last active ")+job.path)),
-          h("small",null,"Hardware-only passes are not strict software verification.")):null,
-        state.phase==="index"&&!index?h("p",{className:"mi-current"}, "Cross-checked "+num(state.index_entries)+" "+(state.index_kind||"Stash")+" entries"):null,
-        state.current?h("div",{className:"mi-current"},h("small",null,state.phase==="inventory"?"Enumerating folder":state.active?"Current file":"Last recorded path"),
-          h("div",null,state.current),state.current_size!=null?h("small",null,bytes(state.current_size)+(state.current_started&&state.active?" · "+duration(snapshot.server_time-state.current_started)+" on this file":"")):null):null,
-        h("small",{className:"mi-progress-note"},legacy?"Detailed live progress is available from the next scan; existing results are unchanged.":
-          "Progress counts files, including reused results. Size is the logical size of completed files, not disk I/O. ETA is approximate and appears after 10 files and 30 seconds of checking.")));
+        state.phase==="index"&&!index?h("p",{className:"mi-current"}, "Cross-checked "+num(state.index_entries)+" "+(state.index_kind||"Stash")+" entries"):null));
   }
   function Results() {
     const client=useApolloClient();
