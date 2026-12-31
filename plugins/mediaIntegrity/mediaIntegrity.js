@@ -61,6 +61,28 @@
   };
   const phases={inventory:"Discovering files",index:"Cross-checking Stash index",checking:"Checking files",waiting_index:"Physical checks finished — waiting for Stash index",
     export:"Exporting reports",done:"Scan complete",incomplete:"Finished — incomplete coverage",interrupted:"Interrupted — resume to continue",legacy:"Previous scan"};
+  const workerStages={reading:"Reading file",probing:"Probing media",hardware:"Hardware decoding",software:"Software decoding",fallback:"CPU fallback",archive:"Validating archive CRC"};
+  function WorkerPanel({slot,job,serverTime,active}) {
+    const stage=job.stage;
+    const progressKnown=Number.isFinite(job.total)&&job.total>0&&Number.isFinite(job.done);
+    const percent=progressKnown?100*Math.min(1,Math.max(0,job.done/job.total)):null;
+    const fileElapsed=job.started?duration((active?serverTime:job.updated??job.started)-job.started):"—";
+    const stageElapsed=job.stage_started&&job.updated?Math.max(0,job.updated-job.stage_started):null;
+    const rate=job.unit==="seconds"?job.speed:job.unit==="bytes"&&stageElapsed>0&&job.done>0?job.done/stageElapsed:null;
+    const eta=progressKnown&&Number.isFinite(rate)&&rate>0?duration(Math.max(0,job.total-job.done)/rate):"—";
+    const progressLabel=job.unit==="bytes"?(stage==="archive"?"Uncompressed bytes: ":"Bytes read: ")+bytes(job.done)+" / "+bytes(job.total):job.unit==="seconds"?"Decoded timestamp: "+duration(job.done)+" / "+duration(job.total):null;
+    return h("div",{className:"mi-worker mi-worker-"+slot},
+      h("div",{className:"mi-progress-phase"},
+        h("strong",null,slot==="cpu"?"CPU worker":gpuNames[slot]),
+        h("span",{className:"mi-status "+(stage==="fallback"?"mi-review":stage==="hardware"?"mi-good":"mi-neutral")},active?(workerStages[stage]||"Starting — awaiting telemetry"):"Last assigned")),
+      h("div",{className:"mi-worker-path"},job.path),
+      h("div",{className:"mi-progress-phase"},h("small",null,"File size: "+bytes(job.size)),percent!==null?h("strong",null,percent.toFixed(1)+"%"):null),
+      active?h("progress",{className:"mi-scan-bar",max:100,...(percent===null?{}:{value:percent}),"aria-label":(slot==="cpu"?"CPU":gpuNames[slot])+" file stage progress"}):null,
+      progressLabel?h("small",null,progressLabel):null,
+      h("div",{className:"mi-worker-stats"},
+        tile("File elapsed",fileElapsed),tile("Stage speed",rate>0?(job.unit==="seconds"?rate.toFixed(1)+"×":bytes(rate)+"/s"):"—"),tile("Stage ETA",eta)),
+      job.reason?h("details",{className:"mi-worker-reason"},h("summary",null,"CPU fallback reason"),h("div",null,job.reason)):null);
+  }
   function ProgressPanel({snapshot,mode,error,onSwitch}) {
     const state=snapshot?.scans?.[mode];
     const other=mode==="full"?"quick":"full";
@@ -110,15 +132,17 @@
           tile("Flagged",state.flagged==null?"—":num(state.flagged),state.flagged?"mi-warn-tile":""),
           tile("Newly checked file size",bytes(state.checked_bytes)),tile("Reused file size",bytes(state.reused_bytes)),
           tile("Elapsed (scan)",duration(state.elapsed)),tile("Media elapsed",duration(state.media_elapsed)),tile("Media ETA",duration(state.eta_seconds))), 
-        processed>0&&state.checked===0?h("p",{className:"mi-progress-note"},"All "+num(state.reused)+" processed files used saved results. No new media checks or video decoding have taken place."):null,
-        state.current?h("div",{className:"mi-current"},h("small",null,state.phase==="inventory"?"Enumerating folder":state.active?"Current media file":"Last recorded media path"),
+        processed>0&&state.checked===0?h("p",{className:"mi-progress-note"},"All "+num(state.reused)+" processed files used saved results. No newly completed media checks yet."):null,
+        state.current&&!state.cpu_active?h("div",{className:"mi-current"},h("small",null,state.phase==="inventory"?"Enumerating folder":state.active?"Current media file":"Last recorded media path"),
           h("div",null,state.current),state.current_size!=null?h("small",null,bytes(state.current_size)+(state.current_started&&state.active?" · "+duration(snapshot.server_time-state.current_started)+" on this file":"")):null):null,
         state.gpu_requested?.length?h("div",{className:"mi-current"},
           h("strong",null,"Video acceleration: "+(state.gpu_mode?.length?state.gpu_mode.map(g=>gpuNames[g]).join(" + "):"Software fallback")),
           state.gpu_requested.filter(g=>!state.gpu_mode?.includes(g)).length?h("div",null,"Unavailable: "+state.gpu_requested.filter(g=>!state.gpu_mode?.includes(g)).map(g=>gpuNames[g]).join(", ")):null,
-          h("div",null,"New successful decodes — Intel: "+num(state.decoder_counts?.intel)+" · NVIDIA: "+num(state.decoder_counts?.nvidia)+" · Software: "+num(state.decoder_counts?.software)+" · Fallback attempts completed: "+num(state.decoder_counts?.fallback)),
-          ...Object.entries(state.gpu_active??{}).map(([gpu,job])=>h("div",{key:gpu},gpuNames[gpu]+": "+(state.active?"Checking ":"Last active ")+job.path)),
+          h("div",null,"New successful direct decodes — Intel: "+num(state.decoder_counts?.intel)+" · NVIDIA: "+num(state.decoder_counts?.nvidia)+" · Software: "+num(state.decoder_counts?.software)+" · CPU fallback checks completed: "+num(state.decoder_counts?.fallback)),
           h("small",null,"Hardware-only passes are not strict software verification.")):null,
+        (Object.keys(state.gpu_active??{}).length||state.cpu_active)?h("div",{className:"mi-workers"},
+          ...Object.entries(state.gpu_active??{}).map(([gpu,job])=>h(WorkerPanel,{key:gpu,slot:gpu,job,serverTime:snapshot.server_time,active:state.active})),
+          state.cpu_active?h(WorkerPanel,{key:"cpu",slot:"cpu",job:state.cpu_active,serverTime:snapshot.server_time,active:state.active}):null):null,
         h("small",{className:"mi-progress-note"},legacy?"Detailed live progress is available from the next scan; existing results are unchanged.":
           "Progress counts files, including reused results. Size is the logical size of completed files, not disk I/O. ETA is approximate and appears after 10 files and 30 seconds of checking."),
         h("div",{className:"mi-index-scope"},h("strong",null,"Stash index cross-check"),h("small",null,indexNames[scope])),

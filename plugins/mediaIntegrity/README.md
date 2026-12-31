@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.10
+# Media Integrity Checker v0.1.11
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -100,6 +100,25 @@ The decoder and cross-check choices are independent. The submission summary
 shows the exact settings before queueing; progress shows the recorded settings
 for the run itself. The launcher disables new submissions while it detects an
 active integrity scan. Stash Settings task shortcuts remain CPU-only.
+
+## Live worker progress (v0.1.11)
+
+Each active Intel, NVIDIA and CPU worker reports its current path, file size,
+file elapsed time and processing stage. Byte reads use physical file size;
+ZIP/CBZ CRC validation uses uncompressed member bytes, with the original
+archive size also shown. FFmpeg decoding uses output timestamps relative to
+reported media duration, not a literal byte count. The progress bar resets
+at each stage and on CPU fallback. Unknown durations show indeterminate
+progress. Speed and stage ETA are approximate and do not include subsequent
+stages. Hardware fallback reasons are shown when available; GPU assignment
+is not a GPU utilisation measurement. Workers publish bounded, atomic,
+run/assignment-specific sidecar snapshots without writing to SQLite or
+blocking the decoder. Very fast files may finish between UI polls.
+
+NVIDIA downloads now request the single native NVDEC pixel format matching
+the probed stream (e.g. NV12 for ordinary 8-bit 4:2:0). Unknown formats and
+failed hardware checks still use software fallback. Saved results are
+preserved; use a fresh full check to exercise the corrected hardware path.
 
 ## Per-run hardware decoding and empty markers (v0.1.7)
 

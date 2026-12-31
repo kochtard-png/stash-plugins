@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import selectors
 import shutil
 import signal
 import sqlite3
@@ -258,11 +259,119 @@ def gpu_available(ffmpeg, gpu, device):
         return False,clean(exc)
 
 
-def media_check(path, kind, ffprobe, ffmpeg, threads, timeout, gpu=None, devices=None):
+# Small atomic snapshots live beside the database; workers never write SQLite.
+# The run/assignment identifier prevents a previous file's progress appearing
+# under the next file. Small files avoid writes until they take noticeable time.
+class WorkerProgress:
+    def __init__(self,directory,mode,run,slot,token):
+        self.path=Path(directory)/(mode+"-worker-"+slot+".json")
+        self.state={"run":run,"token":token}
+        self.last=0
+        self.created=time.monotonic()
+
+    def __call__(self,stage,done=None,total=None,unit=None,method=None,reason=None,speed=None):
+        clock=time.monotonic()
+        changed=self.state.get("stage")!=stage
+        if changed:
+            self.state.update(stage=stage,stage_started=time.time(),done=None,total=None,unit=None,method=None,speed=None)
+        # Keep the original hardware failure visible throughout CPU fallback.
+        self.state.update(done=done,total=total,unit=unit,method=method,speed=speed)
+        if reason: self.state["reason"]=clean(reason,500)
+        if clock-self.created<1 and not reason: return
+        if not changed and clock-self.last<1 and not reason: return
+        self.last=clock
+        self.state["updated"]=time.time()
+        tmp=self.path.with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(self.state,ensure_ascii=True),encoding="utf-8")
+            os.replace(tmp,self.path)
+        except OSError:
+            # Losing progress must never turn valid media into corrupt media.
+            pass
+
+def worker_progress_snapshot(directory,mode,run,slot,assignment):
+    if not assignment.get("token"): return assignment
+    try:
+        with open(Path(directory)/(mode+"-worker-"+slot+".json"),"rb") as f:
+            state=json.loads(f.read(16384))
+        if state.get("run")==run and state.get("token")==assignment["token"]:
+            return {**assignment,**state}
+    except (OSError,ValueError,TypeError,AttributeError):
+        pass
+    return assignment
+
+# FFmpeg 7.1 NVDEC chooses the native hardware surface format, not the
+# source planar format. Request exactly one valid format for hwdownload.
+NVDEC_DOWNLOAD={
+    "yuv420p":"nv12","yuvj420p":"nv12","nv12":"nv12",
+    "yuv420p10le":"p010le","p010le":"p010le",
+    "yuv420p12le":"p016le","p016le":"p016le",
+    "yuv444p":"yuv444p","yuvj444p":"yuv444p",
+    "yuv444p10le":"yuv444p16le","yuv444p12le":"yuv444p16le","yuv444p16le":"yuv444p16le",
+}
+
+def decode_command(args,timeout,report=None,media_duration=None):
+    """Drain both FFmpeg pipes, preserving errors and reporting timestamp progress.
+    Bound retained stderr/progress state and enforce the existing per-attempt timeout."""
+    start=time.monotonic()
+    maximum={"frame":0,"out_time_us":0}
+    stderr=bytearray()
+    buffer=b""
+    speed=None
+    with subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                          preexec_fn=child_guard if LIBC else None) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout,selectors.EVENT_READ,"stdout")
+                selector.register(proc.stderr,selectors.EVENT_READ,"stderr")
+                def parse(line):
+                    nonlocal speed
+                    key,sep,value=line.decode("utf-8","replace").partition("=")
+                    value=value.strip()
+                    if not sep: return
+                    if key in maximum and value.lstrip("-").isdigit():
+                        maximum[key]=max(maximum[key],int(value))
+                    elif key=="speed":
+                        try:
+                            v=float(value.rstrip("x"))
+                            speed=v if math.isfinite(v) and v>0 else None
+                        except ValueError: speed=None
+                    elif key=="progress" and report:
+                        report(maximum["out_time_us"]/1e6,media_duration,speed)
+                while selector.get_map() or proc.poll() is None:
+                    if timeout and time.monotonic()-start>=timeout:
+                        raise subprocess.TimeoutExpired(args,timeout)
+                    if not selector.get_map():
+                        proc.wait(timeout=max(0,timeout-(time.monotonic()-start)) if timeout else None)
+                        break
+                    for key,_ in selector.select(.25):
+                        data=os.read(key.fileobj.fileno(),65536)
+                        if not data:
+                            selector.unregister(key.fileobj)
+                            if key.data=="stdout" and buffer:
+                                parse(buffer);buffer=b""
+                            continue
+                        if key.data=="stderr":
+                            if len(stderr)<8192: stderr.extend(data[:8192-len(stderr)])
+                            # Do not overlook a diagnostic following excessive whitespace.
+                            if data.strip() and not stderr.strip():
+                                stderr[:]=data.strip()[:8192]
+                        else:
+                            lines=(buffer+data).split(b"\n")
+                            buffer=lines.pop()[-16384:]
+                            for line in lines: parse(line)
+            return proc.wait(),bytes(stderr),maximum
+        except BaseException:
+            if proc.poll() is None: proc.kill()
+            proc.wait()
+            raise
+
+def media_check(path, kind, ffprobe, ffmpeg, threads, timeout, gpu=None, devices=None, reporter=None):
+    if reporter: reporter("probing")
     # Keep probing and decoding local. No URL inputs or network protocols.
     try:
         probe = command([ffprobe,"-v","error","-protocol_whitelist","file,pipe",
-            "-show_entries","stream=index,codec_type,codec_name:stream_disposition=attached_pic:format=duration",
+            "-show_entries","stream=index,codec_type,codec_name,pix_fmt:stream_disposition=attached_pic:format=duration",
             "-of","json",path], 120)
     except subprocess.TimeoutExpired:
         return "PROBE_REVIEW","FFprobe timed out"
@@ -285,27 +394,41 @@ def media_check(path, kind, ffprobe, ffmpeg, threads, timeout, gpu=None, devices
     # use software because a single hardware-download filter cannot certify all streams.
     videos=[v for v in streams if v.get("codec_type")=="video"]
     eligible=kind=="video" and len(videos)==1 and not videos[0].get("disposition",{}).get("attached_pic",0)
-    def decode(accel=None):
+    try:
+        media_duration=float(info.get("format",{}).get("duration",0))
+        if not math.isfinite(media_duration) or media_duration<=0: media_duration=None
+    except (TypeError,ValueError): media_duration=None
+    def decode(accel=None,fallback=None):
+        stage="hardware" if accel else "fallback" if fallback else "software"
+        method=accel or "cpu"
+        if reporter: reporter(stage,done=0,total=media_duration,unit="seconds",method=method,reason=fallback)
         hw=gpu_input(accel,devices) if accel else []
         # hwdownload requires actual hardware frames; it fails rather than
         # silently accepting a software decoder. Format negotiation can fail
         # on unusual profiles, which are retried using the software path.
-        filters=["-vf","hwdownload,format=nv12|p010le|p016le|yuv420p|yuv444p|yuv444p16le"] if accel else []
+        if accel=="nvidia":
+            pixel=videos[0].get("pix_fmt")
+            native=NVDEC_DOWNLOAD.get(pixel)
+            if native is None:
+                return "UNSUPPORTED_MEDIA","No known NVDEC download format for "+str(pixel)
+            filters=["-vf","hwdownload,format="+native]
+        else:
+            filters=["-vf","hwdownload,format=nv12|p010le|p016le|yuv420p|yuv444p|yuv444p16le"] if accel else []
+        def update(decoded,total,speed):
+            if reporter: reporter(stage,done=decoded,total=total,unit="seconds",method=method,speed=speed)
         try:
-            result=command([ffmpeg,"-nostdin","-hide_banner","-loglevel","error","-xerror",
+            code,errors,maximum=decode_command([ffmpeg,"-nostdin","-hide_banner","-loglevel","error","-xerror",
                 "-err_detect","explode","-protocol_whitelist","file,pipe","-threads",str(threads),
                 *hw,"-i",path,"-map","0:v?","-map","0:a?","-sn","-dn",*filters,"-filter_threads","1",
                 "-filter_complex_threads","1","-max_error_rate","0","-nostats",
-                "-progress","pipe:1","-f","null","-"],timeout or None)
+                "-progress","pipe:1","-f","null","-"],timeout or None,update,media_duration)
         except subprocess.TimeoutExpired:
             return "DECODE_TIMEOUT","Decode exceeded configured time limit"
-        if result.returncode or result.stderr.strip():
-            detail=errtext(result)
+        if code or errors.strip():
+            detail=clean(errors.decode("utf-8","replace")) or f"Exit code {code}"
             return ("UNSUPPORTED_MEDIA" if unsupported(detail) else "DECODE_REVIEW"),detail
-        lines=result.stdout.decode("utf-8","replace").splitlines()
         def max_metric(key):
-            return max((int(v) for line in lines if line.startswith(key+"=")
-                        for v in [line.split("=",1)[1].strip()] if v.lstrip("-").isdigit()),default=0)
+            return maximum.get(key,0)
         if expected=="video" and max_metric("frame")<=0:
             return "DECODE_REVIEW","No decoded video/image frames"
         if expected=="audio" and max_metric("out_time_us")<=0:
@@ -323,16 +446,21 @@ def media_check(path, kind, ffprobe, ffmpeg, threads, timeout, gpu=None, devices
         if status=="DECODE_OK":
             return ("DECODE_OK_VAAPI" if gpu=="intel" else "DECODE_OK_CUDA"),detail+" using "+("Intel VAAPI" if gpu=="intel" else "NVIDIA CUDA/NVDEC")+" for video; not software-equivalent"
         # GPU/driver/codec errors are not proof of damaged media.
-        cpu_status,cpu_detail=decode()
+        cpu_status,cpu_detail=decode(fallback=detail)
         return cpu_status,cpu_detail+" | Software fallback from "+gpu+": "+clean(detail,500)
+    if gpu and not eligible:
+        reason="Multiple video streams or attached pictures require software decoding"
+        status,detail=decode(fallback=reason)
+        return status,detail+" | Software fallback from "+gpu+": "+reason
     return decode()
 
-def inspect(path, st, kind, mode, ffprobe, ffmpeg, threads, timeout, gpu=None, devices=None, patterns=None):
+def inspect(path, st, kind, mode, ffprobe, ffmpeg, threads, timeout, gpu=None, devices=None, patterns=None, reporter=None):
     if st.st_size == 0:
         if ignored_marker(path,kind,st.st_size,marker_patterns() if patterns is None else patterns):
             return "IGNORED_MARKER","Expected empty non-media marker; not content-validated"
         return "ZERO_BYTES","Empty regular file"
     total = 0
+    if reporter: reporter("reading",done=0,total=st.st_size,unit="bytes")
     try:
         flags = os.O_RDONLY | getattr(os,"O_NOFOLLOW",0) | getattr(os,"O_NONBLOCK",0)
         with os.fdopen(os.open(path,flags),"rb") as f:
@@ -344,6 +472,7 @@ def inspect(path, st, kind, mode, ffprobe, ffmpeg, threads, timeout, gpu=None, d
                 if not data:
                     break
                 total += len(data)
+                if reporter: reporter("reading",done=total,total=st.st_size,unit="bytes")
         if total != st.st_size:
             return "CHANGED","Read length differs from initial size"
     except OSError as exc:
@@ -359,14 +488,23 @@ def inspect(path, st, kind, mode, ffprobe, ffmpeg, threads, timeout, gpu=None, d
                     return "UNSUPPORTED_MEDIA","Archive exceeds CRC validation safety limit"
                 if any(e.flag_bits & 1 for e in entries):
                     return "UNSUPPORTED_MEDIA","Encrypted archive"
-                bad = archive.testzip()
-                return ("ARCHIVE_REVIEW","Bad CRC: "+clean(bad)) if bad else ("ARCHIVE_CRC_OK","Archive CRC verified; individual image content not decoded")
+                expanded=sum(e.file_size for e in entries)
+                validated=0
+                if reporter: reporter("archive",done=0,total=expanded,unit="bytes")
+                for entry in entries:
+                    with archive.open(entry) as member:
+                        while True:
+                            data=member.read(BLOCK)
+                            if not data: break
+                            validated+=len(data)
+                            if reporter: reporter("archive",done=validated,total=expanded,unit="bytes")
+                return "ARCHIVE_CRC_OK","Archive CRC verified; individual image content not decoded"
         except (NotImplementedError,RuntimeError) as exc:
             return "UNSUPPORTED_MEDIA",clean(exc)
         except Exception as exc:
             return "ARCHIVE_REVIEW",clean(exc)
     try:
-        return media_check(path,kind,ffprobe,ffmpeg,threads,timeout,gpu,devices)
+        return media_check(path,kind,ffprobe,ffmpeg,threads,timeout,gpu,devices,reporter)
     except OSError as exc:
         raise RuntimeError("Failed to launch media decoder: "+clean(exc)) from None
 
@@ -518,13 +656,13 @@ class ScanProgress:
     def begin_checks(self,total):
         self.check_clock=time.monotonic()
         self.update(phase="checking",total=total,discovered=total,current=None,
-                    current_size=None,check_started=time.time(),index_kind=None)
+                    current_size=None,check_started=time.time(),check_elapsed_at=time.time(),index_kind=None)
 
     def checked(self,checked,reused,flagged,checked_bytes,reused_bytes):
         self.update(checked=checked,reused=reused,flagged=flagged,
                     checked_bytes=checked_bytes,reused_bytes=reused_bytes,
-                    check_elapsed=max(0,time.monotonic()-self.check_clock),
-                    current=None,current_size=None,current_started=None)
+                    check_elapsed=max(0,time.monotonic()-self.check_clock),check_elapsed_at=time.time(),
+                    current=None,current_size=None,current_started=None,cpu_active=None)
 
 
 def scan_lock_held(directory,mode,lock_type="progress"):
@@ -572,8 +710,13 @@ def scan_progress_results(directory):
             remaining=None if state["total"] is None else max(0,state["total"]-processed)
             state["remaining"]=remaining
             state["media_elapsed"]=state.get("check_elapsed",0)
-            if active and state["phase"]=="checking" and state.get("current_started"):
-                state["media_elapsed"]+=max(0,result["server_time"]-state["current_started"])
+            if active and state["phase"]=="checking":
+                anchor=state.get("check_elapsed_at") or (state.get("check_started") if not state.get("reconciling") and not state.get("check_elapsed") else state.get("current_started"))
+                if anchor: state["media_elapsed"]+=max(0,end-anchor)
+                state["gpu_active"]={gpu:worker_progress_snapshot(directory,mode,run,gpu,job)
+                    for gpu,job in state.get("gpu_active",{}).items() if gpu in ("intel","nvidia")}
+                if state.get("cpu_active"):
+                    state["cpu_active"]=worker_progress_snapshot(directory,mode,run,"cpu",state["cpu_active"])
             state["eta_seconds"]=None
             if active and state["phase"]=="checking" and remaining is not None and processed>=10 and state["check_elapsed"]>=30:
                 # File-count estimate; reused results and varying file sizes can skew it.
@@ -901,7 +1044,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
         progress_floor=0.05
         counts=collections.Counter()
         def publish():
-            active={gpu:{"path":display_path(job[1]),"started":job[3]} for gpu,job in pending.items()}
+            active={gpu:{"path":display_path(job[1]),"size":job[2].st_size,"started":job[3],"token":job[4]} for gpu,job in pending.items()}
             telemetry.update(gpu_active=active,decoder_counts=dict(counts))
         def commit_result(raw,st,status,detail,reuse=False):
             nonlocal checked,reused,flagged,checked_bytes,reused_bytes,last
@@ -936,7 +1079,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                 last=t
 
         def collect(gpu):
-            proc,raw,st,_=pending[gpu]
+            proc,raw,st,_,_=pending[gpu]
             out,_=proc.communicate()
             del pending[gpu]
             if proc.returncode:
@@ -992,14 +1135,19 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                     args=[path,kind,mode,ffprobe,ffmpeg,threads,timeout,gpu,devices,list(patterns)]
                     proc=subprocess.Popen([sys.executable,os.path.abspath(__file__),"--media-worker"],
                         stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=None,preexec_fn=child_guard if LIBC else None)
-                    pending[gpu]=(proc,raw,st,time.time())
-                    proc.stdin.write(json.dumps({"args":args,"signature":signature(st)}).encode())
+                    token=str(time.time_ns())
+                    pending[gpu]=(proc,raw,st,time.time(),token)
+                    proc.stdin.write(json.dumps({"args":args,"signature":signature(st),"telemetry":[store.directory,mode,run,gpu,token]}).encode())
                     proc.stdin.close();proc.stdin=None
                     publish();db.commit()
                 else:
-                    telemetry.update(current=display_path(raw),current_size=st.st_size,current_started=time.time())
+                    token=str(time.time_ns())
+                    started=time.time()
+                    telemetry.update(current=display_path(raw),current_size=st.st_size,current_started=started,
+                                     cpu_active={"path":display_path(raw),"size":st.st_size,"started":started,"token":token})
                     db.commit()
-                    status,detail=inspect(path,st,kind,mode,ffprobe,ffmpeg,threads,timeout,None,None,patterns)
+                    reporter=WorkerProgress(store.directory,mode,run,"cpu",token)
+                    status,detail=inspect(path,st,kind,mode,ffprobe,ffmpeg,threads,timeout,None,None,patterns,reporter)
                     commit_result(raw,st,status,detail)
             while pending:
                 while not any(job[0].poll() is not None for job in pending.values()):
@@ -1030,7 +1178,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
             index_at=db.execute("SELECT index_at FROM inventory_cache WHERE mode=?",(mode,)).fetchone()[0]
             db.execute("INSERT OR IGNORE INTO inventory SELECT path FROM inventory_parts WHERE mode=? AND source=1",(mode,))
             total=db.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
-            telemetry.update(phase="checking",total=total,discovered=total,index_at=index_at,reconciling=True)
+            telemetry.update(phase="checking",total=total,discovered=total,index_at=index_at,reconciling=True,check_elapsed_at=time.time(),check_elapsed=max(0,time.monotonic()-telemetry.check_clock))
             db.commit()
             log(f"Reconciling inventory: {max(0,total-checked-reused):,} additional indexed paths")
             check_files(remaining_only=True)
@@ -1415,7 +1563,8 @@ def media_worker(payload):
     st=os.lstat(path)
     if not stat.S_ISREG(st.st_mode) or tuple(payload["signature"])!=signature(st):
         return "CHANGED","File changed before worker started"
-    return inspect(path,st,kind,mode,ffprobe,ffmpeg,threads,timeout,gpu,devices,patterns)
+    reporter=WorkerProgress(*payload["telemetry"]) if payload.get("telemetry") else None
+    return inspect(path,st,kind,mode,ffprobe,ffmpeg,threads,timeout,gpu,devices,patterns,reporter)
 
 
 def main(payload):
