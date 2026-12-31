@@ -23,6 +23,7 @@
     ["resume_quick_index","Quick — reuse inventory, refresh index"],["resume_quick_files","Quick — refresh inventory, reuse index"],
     ["reclassify_markers","Reclassify existing empty markers"]
   ];
+  const indexNames={archive:"Archive-aware — physical Stash files",full:"Full — scene/image objects",scenes:"Scenes only",none:"Filesystem only — no Stash index"};
   const gpuNames={intel:"Intel VAAPI",nvidia:"NVIDIA NVDEC",cpu:"CPU only",both:"Intel + NVIDIA"};
   const fmt = new Intl.NumberFormat();
   const labels = {
@@ -66,6 +67,10 @@
     const indexCounts=index?.counts??{};
     const indexKnown=index?.kind_total!=null;
     const indexDone=index?.phase==="done";
+    const indexTotal=index?.total;
+    const overall=indexTotal!=null?(indexTotal===0?100:Math.min(100,100*index.processed/indexTotal)):null;
+    const indexType={scene:"Scenes",image:"Images",file:"Physical Stash files"};
+    const scope=state?.index_mode??"full";
     const indexPercent=indexDone?100:indexKnown?(index.kind_total===0?100:Math.min(100,100*(indexCounts[index.kind]??0)/index.kind_total)):null;
     const provisional=state?.parallel_index&&!state?.reconciling;
     const legacy=state?.phase==="legacy";
@@ -93,15 +98,24 @@
           tile("Flagged",state.flagged==null?"—":num(state.flagged),state.flagged?"mi-warn-tile":""),
           tile("Newly checked file size",bytes(state.checked_bytes)),tile("Reused file size",bytes(state.reused_bytes)),
           tile("Elapsed (scan)",duration(state.elapsed)),tile("Media elapsed",duration(state.media_elapsed)),tile("Media ETA",duration(state.eta_seconds))), 
+        h("small",{className:"mi-progress-note"},"Stash cross-check: "+indexNames[scope]),
         index?h("div",{className:"mi-index-progress"},
           h("div",{className:"mi-progress-phase"},h("strong",null,"Stash index cross-check"),
             h("span",{className:"mi-status "+(indexDone?"mi-good":"mi-neutral")},({running:"Running",done:"Complete",failed:"Incomplete — failed",interrupted:"Interrupted"})[index.phase]||index.phase)),
-          h("div",{className:"mi-progress-phase"},h("span",null,indexDone?"All queried entries":(index.kind==="scene"?"Scenes":"Images")+" · "+num(indexCounts[index.kind])+(indexKnown?" / "+num(index.kind_total):" entries")),
+          h("div",{className:"mi-progress-phase"},h("span",null,indexDone?"All queried entries":(indexType[index.kind]??index.kind)+" · "+num(indexCounts[index.kind])+(indexKnown?" / "+num(index.kind_total):" entries")),
             indexPercent!==null?h("strong",null,indexPercent.toFixed(1)+"%"):null),
           h("progress",{className:"mi-scan-bar",max:100,...(indexPercent!=null?{value:indexPercent}:index.phase==="running"?{}:{value:0}),"aria-label":"Stash index progress"}),
-          h("div",{className:"mi-progress-stats"},tile("Scenes",num(indexCounts.scene)),tile("Images",num(indexCounts.image)),tile("Total entries",num(index.processed)),
+          overall!==null&&scope==="full"?h("div",null,
+            h("div",{className:"mi-progress-phase"},h("span",null,"Overall object cross-check · "+num(index.processed)+" / "+num(indexTotal)),h("strong",null,overall.toFixed(1)+"%")),
+            h("progress",{className:"mi-scan-bar",value:overall,max:100,"aria-label":"Overall Stash index progress"})):null,
+          h("div",{className:"mi-progress-stats"},
+            ...Object.entries(indexCounts).map(([key,value])=>tile(indexType[key]??key,num(value))),
+            tile("Total entries",num(index.processed)),
+            index.unique_paths!=null?tile("Unique indexed paths",num(index.unique_paths)):null,
+            scope==="archive"&&index.archive_paths!=null?tile("ZIP / CBZ file records",num(index.archive_paths)):null,
+            index.indexed_only_paths!=null?tile("Indexed paths absent from inventory",num(index.indexed_only_paths)):null,
             tile("Index elapsed",duration(index.elapsed)),tile("Current type ETA",duration(index.eta_seconds))),
-          h("small",{className:"mi-progress-note"},"Index progress counts Stash objects, not files. Indexed-only paths are checked after the physical pass.")):null,
+          h("small",{className:"mi-progress-note"},scope==="archive"?"Physical Stash file records only; ZIP member objects are excluded. File records do not imply a scene or image association.":"Index progress counts Stash objects, not files. Indexed-only paths are checked after the physical pass.")):null,
         state.gpu_requested?.length?h("div",{className:"mi-current"},
           h("strong",null,"Video acceleration: "+(state.gpu_mode?.length?state.gpu_mode.map(g=>gpuNames[g]).join(" + "):"Software fallback")),
           state.gpu_requested.filter(g=>!state.gpu_mode?.includes(g)).length?h("div",null,"Unavailable: "+state.gpu_requested.filter(g=>!state.gpu_mode?.includes(g)).map(g=>gpuNames[g]).join(", ")):null,
@@ -136,14 +150,20 @@
     const [submitting,setSubmitting]=useState(false);
     const [submitMessage,setSubmitMessage]=useState("");
     const [submitError,setSubmitError]=useState("");
+    const [indexMode,setIndexMode]=useState("archive");
+    const [pageSize,setPageSize]=useState(50);
+    const [jump,setJump]=useState("");
+    const [selected,setSelected]=useState([]);
+    const [bulkConfirm,setBulkConfirm]=useState(null);
+    const [bulkMessage,setBulkMessage]=useState("");
     const fullAction=scanAction!=="reclassify_markers"&&!scanAction.includes("quick");
     const submitScan=async()=>{
       setSubmitting(true);setSubmitMessage("");setSubmitError("");
       try {
         const actionName=scanActions.find(([a])=>a===scanAction)[1];
         const gpu=fullAction?gpuMode:"cpu";
-        const description="Media Integrity Checker: "+actionName+(fullAction?" ("+gpuNames[gpu]+")":"");
-        const result=await client.mutate({mutation:queueTask,variables:{args:{action:scanAction,gpu_mode:gpu},description}});
+        const description="Media Integrity Checker: "+actionName+(scanAction!=="reclassify_markers"?" ("+gpuNames[gpu]+"; "+indexNames[indexMode]+")":"");
+        const result=await client.mutate({mutation:queueTask,variables:{args:{action:scanAction,gpu_mode:gpu,index_mode:indexMode},description}});
         const id=result.data?.runPluginTask;
         if(id==null||id==="")throw new Error("Stash did not return a task ID");
         setSubmitMessage("Queued in Stash (job "+id+").");
@@ -178,7 +198,7 @@
     useEffect(()=>{
       let active=true;
       setLoading(true);setError("");setData(null);
-      client.mutate({mutation:operation,variables:{args:{action:"review",mode,filter,search,page,sort,group}},
+      client.mutate({mutation:operation,variables:{args:{action:"review",mode,filter,search,page,sort,group,page_size:pageSize}},
         fetchPolicy:"no-cache"}).then(result=>{
         if(!active)return;
         const value=result.data?.runPluginOperation;
@@ -188,7 +208,33 @@
       }).catch(err=>{if(active)setError(err.message||"Unable to load results");})
         .finally(()=>{if(active)setLoading(false);});
       return ()=>{active=false;};
-    },[client,mode,filter,search,page,refresh,sort,group]);
+    },[client,mode,filter,search,page,refresh,sort,group,pageSize]);
+    useEffect(()=>{setSelected([]);setBulkConfirm(null);setBulkMessage("");},[mode,filter,search,group]);
+    const selectRows=(rows,checked)=>{
+      const usable=rows.filter(r=>r.reviewable&&r.key&&r.token);
+      setSelected(old=>{
+        const next=new Map(old.map(r=>[r.key,r]));
+        usable.forEach(r=>checked?next.set(r.key,{key:r.key,token:r.token}):next.delete(r.key));
+        return Array.from(next.values());
+      });
+      setBulkConfirm(null);
+    };
+    const bulkApply=async (acknowledged,allMatching=false,confirmation=null)=>{
+      setMutating(true);setActionError("");setBulkMessage("");setBulkConfirm(null);
+      let changed=0,stale=0;
+      try {
+        const requests=allMatching?[{action:"set_matching_reviews",mode,acknowledged,search,expected:confirmation?.count,run:confirmation?.run}]:
+          Array.from({length:Math.ceil(selected.length/250)},(_,i)=>({action:"set_reviews",mode,acknowledged,items:selected.slice(i*250,(i+1)*250)}));
+        for(const args of requests){
+          const response=await client.mutate({mutation:operation,variables:{args},fetchPolicy:"no-cache"});
+          const value=response.data?.runPluginOperation;
+          if(value?.acknowledged!==acknowledged||typeof value.changed!=="number")throw new Error("Bulk acknowledgement not confirmed");
+          changed+=value.changed;stale+=value.stale??0;
+        }
+        setBulkMessage(num(changed)+(acknowledged?" marked reviewed":" reopened")+(stale?" · "+num(stale)+" changed findings skipped":""));
+      }catch(err){setActionError((changed?num(changed)+" already updated. ":"")+(err.message||"Bulk review failed"));}
+      finally{setSelected([]);setRefresh(v=>v+1);setMutating(false);}
+    };
     const scan=data?.scan;
     const pageNow=data?.page ?? page;
     const pages=Math.max(1,Math.ceil((data?.matching??0)/(data?.page_size??50)));
@@ -203,7 +249,11 @@
           scanActions.map(([value,title])=>h("option",{key:value,value},title)))),
         h("label",null,"Video decoder for this run",h("select",{className:"form-control",value:fullAction?gpuMode:"cpu",disabled:!fullAction,onChange:e=>setGpuMode(e.target.value)},
           Object.entries(gpuNames).map(([value,title])=>h("option",{key:value,value},title)))),
+        h("label",null,"Stash cross-check",h("select",{className:"form-control",value:indexMode,disabled:scanAction==="reclassify_markers",onChange:e=>setIndexMode(e.target.value)},
+          Object.entries(indexNames).map(([value,title])=>h("option",{key:value,value},title)))),
         btn(submitting?"Submitting…":"Queue check",submitScan,submitting)),
+      scanAction!=="reclassify_markers"?h("small",{className:"mi-progress-note"},indexMode==="archive"?"One record per physical Stash file; excludes ZIP members and skips object-level tags/links.":indexMode==="none"?"No Stash associations or indexed-only missing paths will be checked.":indexMode==="scenes"?"Only Stash scenes are cross-checked; other associations are unknown.":"Full scene and image associations, including archived members."):null,
+      (scanAction==="resume_full"||scanAction==="resume_quick"||scanAction.endsWith("_files"))&&indexMode!=="none"?h("small",{className:"mi-progress-note"},"Reusing an index requires a completed snapshot of the same cross-check mode. To change mode, choose reuse inventory, refresh index."):null,
       h("small",null,fullAction?"Both GPUs: up to two video files in parallel. Software fallback is automatic; images/audio use software. Existing compatible results are reused unless a fresh check is selected.":"No GPU needed for this task."),
       submitMessage?h("p",{role:"status"},submitMessage):null,
       submitError?h("p",{role:"alert",className:"mi-progress-error"},submitError):null);
@@ -227,17 +277,18 @@
     else if(error) content=h("div",{role:"alert",className:"alert alert-danger"},error);
     else if(!scan) content=h("p",{className:"mi-message"},"No results yet. Run the selected integrity-check task in Stash.");
     else {
-      const indexedUnknown=!scan.index_complete;
+      const indexedUnknown=!(scan.index_coverage??scan.index_complete);
+      const resultScope=scan.index_mode??"full";
       const summary=h("div",{className:"mi-summary"},
         tile("Files recorded",num(scan.files)),tile("Bytes recorded",bytes(scan.size_bytes)),
         tile("Needs review",num(scan.pending_review??scan.flagged),(scan.pending_review??scan.flagged)?"mi-warn-tile":""),
         tile("Reviewed",num(scan.reviewed)),tile("All flagged",num(scan.flagged)),tile("Ignored markers",num(scan.counts?.IGNORED_MARKER)),
-        tile("Unindexed media",scan.unindexed_media==null?"Unknown":num(scan.unindexed_media)),
+        tile(resultScope==="archive"?"Media without Stash file record":"Unindexed media",scan.unindexed_media==null?"Unknown":num(scan.unindexed_media)),
         tile("Newly checked",num(scan.checked)),tile("Reused",num(scan.reused)));
       const heading=h("div",{className:"mi-run"},
         h("span",{className:"mi-status "+(scan.complete?"mi-good":"mi-neutral")},scan.complete?"Scan complete":"Incomplete — live or interrupted"),
         h("span",null,"Started: "+new Date(scan.started).toLocaleString()),
-        h("span",null,"Index cross-check: "+(indexedUnknown?"Not complete":"Complete")),
+        h("span",null,"Index cross-check: "+(resultScope==="none"?"Skipped":scan.index_complete?"Complete":"Not complete")+" · "+indexNames[resultScope]),
         h("span",null,"Walk errors: "+num(scan.walk_errors)),
         h("span",null,"Skipped: "+num(scan.skipped)),
         h("div",{className:"mi-root"},h("strong",null,"Roots: "),scan.roots.join("; ")),
@@ -253,14 +304,38 @@
           groups.map(g=>h("button",{key:g.key,type:"button",className:"mi-group "+(group===g.key?"selected":""),onClick:()=>{setGroup(g.key);setFilter("dvd");setPage(1);}},h("span",null,g.path),h("strong",null,num(g.pending)+" pending / "+num(g.count)))),
           data.dvd_groups_truncated?h("p",null,"First 100 folders shown; use path search for others."):null),
         group?h("div",{className:"mi-active-group"},h("span",null,"Folder: "+(groups.find(g=>g.key===group)?.path??"Selected DVD folder")),btn("Clear folder",()=>{setGroup("");setPage(1);})):null):null;
-      const paging=h("div",{className:"mi-pagination"},
+      const goPage=n=>{setPage(Math.min(pages,Math.max(1,n)));setJump("");setBulkConfirm(null);};
+      const paging=(key)=>h("div",{className:"mi-pagination",key},
         h("span",null,num(data.matching)+" matching files · Page "+num(pageNow)+" of "+num(pages)),
-        btn("Previous",()=>setPage(Math.max(1,pageNow-1)),pageNow<=1),
-        btn("Next",()=>setPage(pageNow+1),pageNow>=pages));
+        h("label",null,"Rows ",h("select",{className:"form-control",value:pageSize,disabled:mutating,onChange:e=>{setPageSize(Number(e.target.value));goPage(1);}},
+          [25,50,100,250,500].map(n=>h("option",{key:n,value:n},n)))),
+        btn("First",()=>goPage(1),pageNow<=1||mutating),
+        btn("Previous",()=>goPage(Math.max(1,pageNow-1)),pageNow<=1||mutating),
+        h("form",{className:"mi-jump",onSubmit:e=>{e.preventDefault();if(/^\d+$/.test(jump))goPage(Number(jump));}},
+          h("input",{className:"form-control",type:"number",min:1,max:pages,value:jump,placeholder:String(pageNow),"aria-label":"Jump to page",disabled:mutating,onChange:e=>setJump(e.target.value)}),
+          h("button",{type:"submit",className:"btn btn-secondary",disabled:!/^\d+$/.test(jump)||mutating},"Go")),
+        btn("Next",()=>goPage(pageNow+1),pageNow>=pages||mutating),
+        btn("Last",()=>goPage(pages),pageNow>=pages||mutating));
+      const eligible=data.rows.filter(r=>r.reviewable&&r.key&&r.token);
+      const selectedKeys=new Set(selected.map(r=>r.key));
+      const allPage=eligible.length>0&&eligible.every(r=>selectedKeys.has(r.key));
+      const filterBulk=(filter==="review"||filter==="reviewed")&&!group&&scan.run&&data.matching>0&&data.matching<=10000;
+      const bulk=h("div",{className:"mi-bulk"},
+        h("strong",null,num(selected.length)+" selected across pages"),
+        btn(allPage?"Deselect page":"Select page",()=>selectRows(eligible,!allPage),!eligible.length||mutating),
+        btn("Clear selection",()=>{setSelected([]);setBulkConfirm(null);},!selected.length||mutating),
+        btn("Mark selected reviewed",()=>setBulkConfirm({ack:true,all:false,count:selected.length}),!selected.length||mutating),
+        btn("Reopen selected",()=>setBulkConfirm({ack:false,all:false,count:selected.length}),!selected.length||mutating),
+        filterBulk?btn((filter==="review"?"Mark":"Reopen")+" all "+num(data.matching)+" matching"+(filter==="review"?" reviewed":""),()=>setBulkConfirm({ack:filter==="review",all:true,count:data.matching,run:scan.run}),mutating):null,
+        bulkConfirm?h("div",{className:"mi-bulk-confirm",role:"status"},
+          h("span",null,(bulkConfirm.ack?"Mark reviewed":"Reopen")+" "+num(bulkConfirm.count)+" "+(bulkConfirm.all?"matching":"selected")+" findings? No media files or tags will change."),
+          btn("Confirm",()=>bulkApply(bulkConfirm.ack,bulkConfirm.all,bulkConfirm),mutating),btn("Cancel",()=>setBulkConfirm(null),mutating)):null,
+        bulkMessage?h("span",{role:"status"},bulkMessage):null);
       const table=data.rows.length?h("div",{className:"mi-table-wrap"},
         h("table",{className:"table table-striped mi-table"},
-          h("thead",null,h("tr",null,["File / path","Size","Result","Detail","Stash","Checked","Review"].map(title=>h("th",{key:title,scope:"col"},title)))),
+          h("thead",null,h("tr",null,h("th",{scope:"col"},h("input",{type:"checkbox",checked:allPage,disabled:!eligible.length||mutating,"aria-label":"Select visible reviewable rows",onChange:e=>selectRows(eligible,e.target.checked)})),["File / path","Size","Result","Detail","Stash","Checked","Review"].map(title=>h("th",{key:title,scope:"col"},title)))),
           h("tbody",null,data.rows.map(row=>h("tr",{key:row.key??row.path},
+            h("td",null,row.reviewable?h("input",{type:"checkbox",checked:selectedKeys.has(row.key),disabled:mutating,"aria-label":"Select finding",onChange:e=>selectRows([row],e.target.checked)}):null),
             h("td",{className:"mi-path"},h("div",null,row.path),h("small",null,row.kind)),
             h("td",{className:"mi-nowrap"},bytes(row.size_bytes)),
             h("td",null,statusBadge(row.status)),
@@ -272,15 +347,15 @@
                 decode:"Decoder diagnostics"
               })[row.diagnostic]|| (row.detail.length>100?row.detail.slice(0,100)+"…":row.detail)),
               h("pre",null,row.detail)): "—"),
-            h("td",null,row.links?.length?row.links.filter(link=>["scene","image"].includes(link.kind)&&/^\d+$/.test(String(link.id))).map((link,i)=>
-              h("div",{key:i},h(Link,{to:"/"+link.kind+"s/"+link.id},link.kind+" "+link.id)))
+            h("td",null,row.links?.length?row.links.filter(link=>["scene","image","file"].includes(link.kind)&&/^\d+$/.test(String(link.id))).map((link,i)=>
+              h("div",{key:i},link.kind==="file"?"Indexed file "+link.id:h(Link,{to:"/"+link.kind+"s/"+link.id},link.kind+" "+link.id)))
               : row.indexed==="yes"?"Indexed":row.indexed==="no"?"Not indexed":"Unknown"),
             h("td",{className:"mi-nowrap"},row.checked?new Date(row.checked).toLocaleString():"—"),
             h("td",{className:"mi-review-action"},row.reviewable?h(React.Fragment,null,
               row.reviewed?h("span",{className:"mi-status mi-neutral"},"Reviewed"):null,
               btn(row.reviewed?"Reopen":"Mark reviewed",()=>toggleReview(row),mutating,{title:row.reviewed?"Return finding to review queue":"Acknowledge this check without changing its result"})): "—")))))) :
-        h("p",{className:"mi-message"},filter==="unindexed"&&indexedUnknown?"Index cross-check is incomplete; unindexed findings are not yet available.":filter==="review"&&!search?"No unreviewed findings.":"No matching files.");
-      content=h(React.Fragment,null,heading,summary,breakdown,groupPanel,paging,table);
+        h("p",{className:"mi-message"},filter==="unindexed"&&indexedUnknown?"Index coverage is skipped, incomplete or limited; unindexed findings are not available.":filter==="review"&&!search?"No unreviewed findings.":"No matching files.");
+      content=h(React.Fragment,null,heading,summary,breakdown,groupPanel,bulk,paging("top"),table,paging("bottom"));
     }
     return h("section",{className:"mi-page"},
       h("h2",null,"Media Integrity Checker"),

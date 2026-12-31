@@ -32,6 +32,7 @@ AUDIO = set("mp3 m4a aac flac ogg opus wav wma aiff aif alac ac3 eac3 dts mka ap
 ARCHIVES = {"zip", "cbz"}
 GPU_OK = {"DECODE_OK_VAAPI", "DECODE_OK_CUDA"}
 GOOD = {"DECODE_OK", "ARCHIVE_CRC_OK", "READ_OK_UNVERIFIED", "IGNORED_MARKER"} | GPU_OK
+INDEX_MODES = {"full","archive","scenes","none"}
 DEFAULT_MARKERS = ".nogallery;.nomedia;.DS_Store;Thumbs.db"
 FLAG = {"ZERO_BYTES", "UNREADABLE", "PROBE_REVIEW", "DECODE_REVIEW", "UNSUPPORTED_MEDIA",
         "DECODE_TIMEOUT", "CHANGED", "STAT_ERROR", "MISSING", "ARCHIVE_REVIEW"}
@@ -155,14 +156,21 @@ class Stash:
         if kind == "scene":
             query = """query($filter:FindFilterType!,$scope:SceneFilterType!){findScenes(filter:$filter,scene_filter:$scope){count scenes{id files{path zip_file{path}} tags{id name}}}}"""
             key, items = "findScenes", "scenes"
+        elif kind=="file":
+            # Fetch physical file records directly, not millions of gallery image
+            # objects. Stash 0.32 FileFilterType.zip_file supports IS_NULL.
+            query="""query($filter:FindFilterType!,$scope:FileFilterType!){findFiles(filter:$filter,file_filter:$scope){count files{id path zip_file{id}}}}"""
+            key,items="findFiles","files"
         else:
             query = """query($filter:FindFilterType!,$scope:ImageFilterType!){findImages(filter:$filter,image_filter:$scope){count images{id visual_files{... on ImageFile{path zip_file{path}} ... on VideoFile{path zip_file{path}}} tags{id name}}}}"""
             key, items = "findImages", "images"
         if not include_tags: query=query.replace(" tags{id name}","")
+        file_scope={"path":scope}
+        if kind=="file": file_scope["zip_file"]={"modifier":"IS_NULL"}
         page = 1
         while True:
             data = self.gql(query, {"filter":{"page":page,"per_page":500,"sort":"id","direction":"ASC"},
-                                    "scope":{"path":scope}})[key]
+                                    "scope":file_scope})[key]
             if page == 1:
                 if on_count: on_count(data["count"])
                 log(f"Stash index: {data['count']:,} {kind} entries matching scan roots")
@@ -362,6 +370,17 @@ def inspect(path, st, kind, mode, ffprobe, ffmpeg, threads, timeout, gpu=None, d
     except OSError as exc:
         raise RuntimeError("Failed to launch media decoder: "+clean(exc)) from None
 
+def run_index_mode(db,mode,run):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_progress'").fetchone():
+        row=db.execute("SELECT state FROM scan_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+        if row: return json.loads(row[0]).get("index_mode","full")
+    return "full"
+
+
+def index_absence_known(scope,complete,kind):
+    return bool(complete and (scope in ("full","archive")))
+
+
 class Store:
     def __init__(self, directory):
         os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -388,6 +407,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS scan_progress(mode TEXT PRIMARY KEY,run TEXT NOT NULL,state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS index_progress(mode TEXT PRIMARY KEY,run TEXT NOT NULL,state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS inventory_parts(mode TEXT,path BLOB,source INTEGER,PRIMARY KEY(mode,source,path));
+        CREATE TABLE IF NOT EXISTS index_cache_scope(mode TEXT PRIMARY KEY,scope TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS inventory_cache(mode TEXT PRIMARY KEY,roots TEXT NOT NULL,
             physical_at TEXT,index_at TEXT,skipped INTEGER NOT NULL DEFAULT 0,legacy INTEGER NOT NULL DEFAULT 0);
         """)
@@ -418,6 +438,7 @@ class Store:
         if not state:
             return None
         _,run,roots,started,complete,errors,index_complete,skipped,checked,reused = state
+        scope=run_index_mode(self.db,mode,run)
         # seen=run selects only current scan records; an interrupted scan is explicitly partial.
         prefix = os.path.join(self.directory,mode)
         header = ["path","size_bytes","kind","status","detail","checked_utc","indexed_in_stash"]
@@ -431,7 +452,7 @@ class Store:
                        EXISTS(SELECT 1 FROM links l WHERE l.mode=r.mode AND l.run=r.seen AND l.path=r.path)
                        FROM records r WHERE r.mode=? AND r.seen=? ORDER BY r.path"""
             for path,size,kind,status,detail,checked_utc,indexed in self.db.execute(query,(mode,run)):
-                index_label = "yes" if indexed else "no" if index_complete else "unknown"
+                index_label = "yes" if indexed else "no" if index_absence_known(scope,index_complete,kind) else "unknown"
                 row = [display_path(path),size,kind,status,detail,checked_utc,index_label]
                 a.writerow(row)
                 if status in FLAG: b.writerow(row)
@@ -440,10 +461,10 @@ class Store:
                 counts[status]+=1;total+=size or 0
         lines = ["MEDIA INTEGRITY CHECKER",f"Started: {started}",f"Exported: {now()}",
             f"Mode: {mode}",f"Scan complete: {'yes' if complete else 'no'}",f"Filesystem walk errors: {errors}",
-            f"Stash index cross-check complete: {'yes' if index_complete else 'no'}",f"Roots: {roots}",
+            f"Stash index scope: {scope}",f"Stash index cross-check complete: {'yes' if index_complete else 'no'}",f"Roots: {roots}",
             f"Files recorded: {sum(counts.values()):,}",f"Recorded size: {total/1e9:.3f} GB",
             f"Symlinks / nonregular skipped: {skipped}",f"Newly checked: {checked}; reused: {reused}",
-            f"Files needing review: {sum(counts[s] for s in FLAG):,}",f"Video/image files not linked to an indexed scene or image: {unindexed:,}","",
+            f"Files needing review: {sum(counts[s] for s in FLAG):,}",f"Unindexed media (selected scope): {unindexed:,}" if index_complete and scope in ("full","archive") else "Unindexed media: unknown (index skipped, limited or incomplete)","",
             *[f"{k}: {v:,}" for k,v in sorted(counts.items())],"",
             "Decoder errors are candidates for review, not conclusive proof of damage.",
             "Hardware-decoded passes are not equivalent to strict software verification. Empty ignored markers are not content-validated.",
@@ -466,9 +487,13 @@ class Store:
             os.replace(prefix+suffix+".tmp",prefix+suffix)
         log(f"{mode}: {sum(counts.values()):,} recorded; {sum(counts[s] for s in FLAG):,} need review; reports {prefix}-*")
         return {"mode":mode,"complete":bool(complete),"files":sum(counts.values()),
-                "flagged":sum(counts[s] for s in FLAG),"unindexed_media":unindexed,"index_complete":bool(index_complete),"reports":self.directory,"results":dict(counts)}
+                "flagged":sum(counts[s] for s in FLAG),"unindexed_media":unindexed if index_complete and scope in ("full","archive") else None,"index_complete":bool(index_complete),"index_mode":scope,"reports":self.directory,"results":dict(counts)}
 
 def paths_of(obj,kind):
+    if kind=="file":
+        if obj.get("zip_file"):
+            raise RuntimeError("Physical-file filter returned an archive member; index coverage incomplete")
+        return [os.path.normpath(obj["path"])] if obj.get("path") else []
     files = obj.get("files" if kind=="scene" else "visual_files") or []
     return list(dict.fromkeys(os.path.normpath((f.get("zip_file") or {}).get("path") or f["path"])
                              for f in files if f.get("path")))
@@ -566,6 +591,8 @@ def scan_progress_results(directory):
                     done=index["counts"].get(index["kind"],0)
                     duration=max(0,end-index.get("kind_started",end))
                     index["kind_total"]=total
+                    planned=index.get("kinds",["scene","image"])
+                    index["total"]=sum(index["totals"][k] for k in planned) if all(k in index["totals"] for k in planned) else None
                     index["eta_seconds"]=round(max(0,total-done)*duration/done) if index["phase"]=="running" and total is not None and done>=100 and duration>=30 else None
                     state["index_progress"]=index
             result["scans"][mode]=state
@@ -581,7 +608,7 @@ RESUME_ACTIONS = {
 }
 
 
-def prepare_resume(store,roots,mode,skip_files,skip_index):
+def prepare_resume(store,roots,mode,skip_files,skip_index,index_mode="full"):
     """Validate cached phases before replacing any previous scan/result state."""
     db=store.db
     row=db.execute("SELECT roots,physical_at,index_at,skipped,legacy FROM inventory_cache WHERE mode=?",(mode,)).fetchone()
@@ -610,10 +637,14 @@ def prepare_resume(store,roots,mode,skip_files,skip_index):
         raise ValueError("Filesystem enumeration did not complete successfully. Use a task that refreshes files.")
     if skip_index and not row[2]:
         raise ValueError("Stash index cross-check did not complete successfully. Use a task that refreshes the index.")
+    if skip_index:
+        scope=db.execute("SELECT scope FROM index_cache_scope WHERE mode=?",(mode,)).fetchone()
+        if (scope[0] if scope else "full")!=index_mode:
+            raise ValueError("Saved Stash index uses a different cross-check mode. Choose reuse inventory, refresh Stash index.")
     return row
 
 
-def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_index=False, parallel=False):
+def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_index=False, parallel=False,index_mode="full"):
     db=store.db
     db.execute("DELETE FROM inventory")
     db.execute("DELETE FROM walk_errors")
@@ -628,6 +659,7 @@ def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_in
         db.execute("UPDATE inventory_cache SET index_at=NULL WHERE mode=?",(mode,))
         db.execute("DELETE FROM inventory_parts WHERE mode=? AND source=1",(mode,))
         db.execute("DELETE FROM links WHERE mode=?",(mode,))
+        db.execute("DELETE FROM index_cache_scope WHERE mode=?",(mode,))
     db.commit()
     skipped,errors=0,0
     if skip_files:
@@ -674,7 +706,11 @@ def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_in
     db.execute("INSERT OR IGNORE INTO inventory SELECT path FROM inventory_parts WHERE mode=? AND source=0",(mode,))
     db.commit()
     index_complete=False
-    if skip_index:
+    if index_mode=="none":
+        log("Stash index cross-check skipped by request; physical files only")
+        telemetry.update(index_at=None,current=None)
+        db.commit()
+    elif skip_index:
         index_at=db.execute("SELECT index_at FROM inventory_cache WHERE mode=?",(mode,)).fetchone()[0]
         telemetry.update(index_reused=True,index_at=index_at,current=None)
         db.execute("UPDATE runs SET index_complete=1 WHERE mode=? AND run=?",(mode,run))
@@ -684,33 +720,35 @@ def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_in
     elif not parallel:
         telemetry.update(phase="index",current=None,discovered=files)
         db.commit()
-        index_complete=index_phase(db,api,mode,run,roots)
+        index_complete=index_phase(db,api,mode,run,roots,index_mode)
         index_at=db.execute("SELECT index_at FROM inventory_cache WHERE mode=?",(mode,)).fetchone()[0]
         telemetry.update(index_at=index_at)
         db.commit()
-    if not parallel or skip_index:
+    if index_mode!="none" and (not parallel or skip_index):
         db.execute("INSERT OR IGNORE INTO inventory SELECT path FROM inventory_parts WHERE mode=? AND source=1",(mode,))
         db.commit()
     return skipped,errors,index_complete
 
 
-def index_phase(db,api,mode,run,roots):
+def index_phase(db,api,mode,run,roots,index_mode="full"):
     """Fetch Stash objects outside write transactions; commit bounded batches."""
-    state=dict(phase="running",kind="scene",counts={"scene":0,"image":0},totals={},
-               started=time.time(),kind_started=time.time(),finished=None)
+    kinds={"full":("scene","image"),"archive":("file",),"scenes":("scene",)}[index_mode]
+    state=dict(phase="running",kind=kinds[0],counts={k:0 for k in kinds},totals={},kinds=list(kinds),
+               scope=index_mode,unique_paths=0,archive_paths=0,started=time.time(),kind_started=time.time(),finished=None)
     resolved=[(root,os.path.realpath(root)) for root in roots]
     def checkpoint():
         state["updated"]=time.time()
         db.execute("INSERT OR REPLACE INTO index_progress VALUES(?,?,?)",(mode,run,json.dumps(state)))
     checkpoint();db.commit()
     try:
-        for kind in ("scene","image"):
+        for kind in kinds:
             state.update(kind=kind,kind_started=time.time())
             checkpoint();db.commit()
             links=[]; paths=[]
             def flush():
                 if links: db.executemany("INSERT OR IGNORE INTO links VALUES(?,?,?,?,?)",links)
-                if paths: db.executemany("INSERT OR IGNORE INTO inventory_parts VALUES(?,?,1)",paths)
+                if paths:
+                    state["unique_paths"]+=db.executemany("INSERT OR IGNORE INTO inventory_parts VALUES(?,?,1)",paths).rowcount
                 checkpoint();db.commit()
                 links.clear();paths.clear()
             def count(n):
@@ -723,7 +761,9 @@ def index_phase(db,api,mode,run,roots):
                         continue
                     raw=os.fsencode(path)
                     links.append((mode,run,raw,kind,str(obj["id"])))
-                    if not os.path.islink(path): paths.append((mode,raw))
+                    if not os.path.islink(path):
+                        paths.append((mode,raw))
+                        if kind=="file" and classify(raw)=="archive": state["archive_paths"]+=1
                 state["counts"][kind]+=1
                 n=state["counts"][kind]
                 if n%500==0 or len(links)>=2000 or time.time()-state["updated"]>=2:
@@ -731,8 +771,11 @@ def index_phase(db,api,mode,run,roots):
                     if n%1000==0: log(f"Cross-checked {n:,} Stash {kind} entries")
             state["totals"][kind]=max(state["counts"][kind],state["totals"].get(kind,0))
             flush()
+        state["indexed_only_paths"]=db.execute("""SELECT COUNT(*) FROM inventory_parts i WHERE i.mode=? AND i.source=1
+            AND NOT EXISTS(SELECT 1 FROM inventory_parts p WHERE p.mode=i.mode AND p.source=0 AND p.path=i.path)""",(mode,)).fetchone()[0]
         state.update(phase="done",finished=time.time())
         db.execute("UPDATE inventory_cache SET index_at=? WHERE mode=?",(now(),mode))
+        db.execute("INSERT OR REPLACE INTO index_cache_scope VALUES(?,?)",(mode,index_mode))
         db.execute("UPDATE runs SET index_complete=1 WHERE mode=? AND run=?",(mode,run))
         checkpoint();db.commit()
         return True
@@ -748,10 +791,10 @@ def index_phase(db,api,mode,run,roots):
         return False
 
 
-def start_index_worker(store,api,mode,run,roots):
+def start_index_worker(store,api,mode,run,roots,index_mode="full"):
     # Separate process: the decoder launcher uses Linux preexec_fn and must
     # remain single-threaded. Credentials travel only over a private stdin pipe.
-    payload=dict(directory=store.directory,connection=api.connection,mode=mode,run=run,roots=roots)
+    payload=dict(directory=store.directory,connection=api.connection,mode=mode,run=run,roots=roots,index_mode=index_mode)
     proc=subprocess.Popen([sys.executable,os.path.abspath(__file__),"--index-worker"],
                           stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,
                           preexec_fn=child_guard if LIBC else None)
@@ -778,7 +821,7 @@ def index_worker_main(payload):
         db.execute("PRAGMA synchronous=FULL")
         with open(os.path.join(payload["directory"],payload["mode"]+"-index.lock"),"a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            return index_phase(db,Stash(payload["connection"]),payload["mode"],payload["run"],payload["roots"])
+            return index_phase(db,Stash(payload["connection"]),payload["mode"],payload["run"],payload["roots"],payload.get("index_mode","full"))
     finally:
         db.close()
 
@@ -800,21 +843,23 @@ def inventory_batches(db,mode,run,remaining_only=False,batch_size=500):
         yield from batch
 
 
-def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=None,gpus=(),devices=None,patterns=None,requested=None):
+def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=None,gpus=(),devices=None,patterns=None,requested=None,index_mode="full"):
     mode,skip_files,skip_index=RESUME_ACTIONS.get(action,("quick" if action=="quick" else "full",False,False))
+    if index_mode not in INDEX_MODES: raise ValueError("Invalid Stash cross-check mode")
+    if index_mode=="none": skip_index=False
     if parallel is None: parallel=isinstance(api,Stash)
-    parallel=bool(parallel and not skip_index)
+    parallel=bool(parallel and not skip_index and index_mode!="none")
     # Separate from the global task lock, so export/tag tasks cannot look like scans.
     with open(os.path.join(store.directory,mode+"-progress.lock"),"a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        return scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files,skip_index,parallel,gpus,devices,patterns,requested)
+        return scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files,skip_index,parallel,gpus,devices,patterns,requested,index_mode)
 
 
-def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files=False,skip_index=False,parallel=False,gpus=(),devices=None,patterns=None,requested=None):
+def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files=False,skip_index=False,parallel=False,gpus=(),devices=None,patterns=None,requested=None,index_mode="full"):
     db=store.db
     patterns=marker_patterns() if patterns is None else patterns
     if skip_files or skip_index:
-        prepare_resume(store,roots,mode,skip_files,skip_index)
+        prepare_resume(store,roots,mode,skip_files,skip_index,index_mode)
     run=str(time.time_ns())
     if skip_index:
         # Preserve completed index associations under the new result run atomically.
@@ -823,7 +868,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
     db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?,0,0,0,0,0,0)",
                (mode,run,json.dumps(roots),now()))
     telemetry=ScanProgress(db,mode,run)
-    telemetry.update(inventory_reused=skip_files,index_reused=skip_index,parallel_index=parallel,
+    telemetry.update(inventory_reused=skip_files,index_reused=skip_index,parallel_index=parallel,index_mode=index_mode,
                      gpu_mode=list(gpus),gpu_requested=list(gpus if requested is None else requested),gpu_active={},decoder_counts={})
     db.commit()
     log("Scan roots: " + "; ".join(roots))
@@ -831,7 +876,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
     worker=None
     pending={}
     try:
-        skipped,errors,index_complete=inventory(store,roots,api,mode,run,telemetry,skip_files,skip_index,parallel)
+        skipped,errors,index_complete=inventory(store,roots,api,mode,run,telemetry,skip_files,skip_index,parallel,index_mode)
         if parallel:
             # Ensure SQLite waits briefly for bounded index batch commits.
             db.execute("PRAGMA busy_timeout=30000")
@@ -846,7 +891,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
         db.commit()
         if parallel:
             try:
-                worker=start_index_worker(store,api,mode,run,roots)
+                worker=start_index_worker(store,api,mode,run,roots,index_mode)
                 log("Stash index cross-check running in parallel with media checks")
             except Exception as exc:
                 log("Could not start index worker; continuing filesystem checks: "+clean(exc),"w")
@@ -977,7 +1022,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                 db.execute("UPDATE runs SET index_complete=0 WHERE mode=? AND run=?",(mode,run))
                 db.execute("UPDATE inventory_cache SET index_at=NULL WHERE mode=?",(mode,))
                 failed=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
-                meta=json.loads(failed[0]) if failed else dict(kind="scene",counts={"scene":0,"image":0},totals={},started=time.time(),kind_started=time.time())
+                meta=json.loads(failed[0]) if failed else dict(kind="file" if index_mode=="archive" else "scene",counts={},totals={},scope=index_mode,started=time.time(),kind_started=time.time())
                 if meta.get("phase") not in ("failed","interrupted"):
                     meta.update(phase="failed",finished=time.time(),updated=time.time())
                     db.execute("INSERT OR REPLACE INTO index_progress VALUES(?,?,?)",(mode,run,json.dumps(meta)))
@@ -1035,6 +1080,9 @@ def apply_tags(store,api,tag_passed=False):
     if not row or not row[1] or not row[2]:
         raise RuntimeError("Tagging requires a complete full scan with a successful Stash index cross-check")
     run=row[0]
+    scope=run_index_mode(store.db,"full",run)
+    if scope!="full":
+        raise RuntimeError("Tagging requires full object cross-check coverage; archive-aware, scenes-only and filesystem-only scans do not apply tags")
     roots=json.loads(row[3])
     if not all(os.path.isdir(root) for root in roots):
         raise RuntimeError("A previously scanned root is no longer available; rescan before tagging")
@@ -1157,6 +1205,71 @@ def set_review(directory,args):
     finally:
         db.close()
 
+def bulk_review(directory,args):
+    mode=args.get("mode")
+    acknowledged=args.get("acknowledged")
+    action=args.get("action")
+    if mode not in ("full","quick") or type(acknowledged) is not bool:
+        raise ValueError("Invalid bulk acknowledgement request")
+    path=Path(directory)/"integrity.sqlite3"
+    if not path.is_file(): raise ValueError("No results to review")
+    items=args.get("items")
+    if action=="set_reviews":
+        if not isinstance(items,list) or not 1<=len(items)<=250:
+            raise ValueError("Select between 1 and 250 findings per request")
+        keys={}
+        for item in items:
+            if not isinstance(item,dict): raise ValueError("Invalid selection")
+            key,token=item.get("key"),item.get("token")
+            if not isinstance(key,str) or not 2<=len(key)<=16384 or len(key)%2 or not re.fullmatch(r"[0-9a-f]+",key):
+                raise ValueError("Invalid file key")
+            if not isinstance(token,str) or not re.fullmatch(r"[0-9a-f]{64}",token):
+                raise ValueError("Invalid result token")
+            keys[bytes.fromhex(key)]=token
+    else:
+        search=args.get("search","")
+        expected=args.get("expected")
+        run=args.get("run")
+        if not isinstance(search,str) or len(search)>256 or type(expected) is not int or not 1<=expected<=10000 or not isinstance(run,str):
+            raise ValueError("Bulk filter requires 1–10,000 current matching findings and a current run")
+    db=sqlite3.connect(path.resolve().as_uri()+"?mode=rw",uri=True,timeout=5)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(REVIEW_TABLE)
+        current=db.execute("SELECT run FROM runs WHERE mode=?",(mode,)).fetchone()
+        if not current: raise ValueError("No current results")
+        current=current[0]
+        rows=[]
+        stale=0
+        if action=="set_reviews":
+            for raw,token in keys.items():
+                row=db.execute("SELECT stamp,status,detail,checked FROM records WHERE mode=? AND seen=? AND path=?",(mode,current,raw)).fetchone()
+                if not row or row[1] not in FLAG or result_token(mode,raw,*row)!=token:
+                    stale+=1;continue
+                rows.append((raw,*row))
+        else:
+            if run!=current: raise ValueError("Scan changed; refresh results before bulk review")
+            flags=sorted(FLAG)
+            ack="EXISTS(SELECT 1 FROM review_ack a WHERE "+ACK_MATCH+")"
+            sql="SELECT r.path,r.stamp,r.status,r.detail,r.checked FROM records r WHERE r.mode=? AND r.seen=? AND r.status IN ("+",".join("?" for _ in flags)+") AND "+("NOT " if acknowledged else "")+ack
+            params=[mode,current,*flags]
+            if search:
+                sql+=" AND instr(lower(CAST(r.path AS TEXT)),lower(?))>0"
+                params.append(search)
+            rows=db.execute(sql+" LIMIT 10001",params).fetchall()
+            if len(rows)!=expected:
+                raise ValueError("Matching findings changed; refresh results and confirm the new count")
+        if acknowledged:
+            ts=now()
+            db.executemany("INSERT OR REPLACE INTO review_ack VALUES(?,?,?,?,?,?,?)",[(mode,*row,ts) for row in rows])
+        else:
+            db.executemany("DELETE FROM review_ack WHERE mode=? AND path=?",[(mode,row[0]) for row in rows])
+        db.commit()
+        return {"acknowledged":acknowledged,"changed":len(rows),"stale":stale}
+    finally:
+        db.close()
+
+
 def review_results(directory, args):
     """Read a bounded page of current checkpoints, even during a scan."""
     mode=args.get("mode","full")
@@ -1177,7 +1290,8 @@ def review_results(directory, args):
         raise ValueError("Invalid DVD group")
     if type(page) is not int or not 1<=page<=1000000:
         raise ValueError("Invalid review page")
-    limit=50
+    limit=args.get("page_size",50)
+    if type(limit) is not int or limit not in (25,50,100,250,500): raise ValueError("Invalid page size")
     path=Path(directory)/"integrity.sqlite3"
     empty={"mode":mode,"scan":None,"rows":[],"matching":0,"page":1,"page_size":limit,"dvd_groups":[]}
     if not path.is_file():
@@ -1192,6 +1306,8 @@ def review_results(directory, args):
         if not run:
             return empty
         run_id,roots,started,complete,errors,index_complete,skipped,checked,reused=run
+        scope=run_index_mode(db,mode,run_id)
+        index_coverage=bool(index_complete and scope in ("full","archive"))
         base="r.mode=? AND r.seen=?"
         params=[mode,run_id]
         grouped=db.execute("SELECT r.status,COUNT(*),COALESCE(SUM(r.size),0) FROM records r WHERE "+base+" GROUP BY r.status",params).fetchall()
@@ -1199,7 +1315,7 @@ def review_results(directory, args):
         linked="EXISTS(SELECT 1 FROM links l WHERE l.mode=r.mode AND l.run=r.seen AND l.path=r.path)"
         unindexed="r.kind IN ('image','video') AND NOT "+linked
         missing_links=None
-        if index_complete:
+        if index_coverage:
             missing_links=db.execute("SELECT COUNT(*) FROM records r WHERE "+base+" AND "+unindexed,params).fetchone()[0]
         ack_exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_ack'").fetchone()
         ack="EXISTS(SELECT 1 FROM review_ack a WHERE "+ACK_MATCH+")" if ack_exists else "0"
@@ -1210,8 +1326,8 @@ def review_results(directory, args):
         dvd_sql="r.status IN ('PROBE_REVIEW','DECODE_REVIEW') AND dvd_group(r.path) IS NOT NULL"
         groups=db.execute("SELECT dvd_group(r.path),COUNT(*),SUM(CASE WHEN "+ack+" THEN 0 ELSE 1 END) FROM records r WHERE "+base+" AND "+dvd_sql+" GROUP BY dvd_group(r.path) ORDER BY dvd_group(r.path) LIMIT 101",params).fetchall()
         dvd_count=db.execute("SELECT COUNT(*) FROM records r WHERE "+base+" AND "+dvd_sql,params).fetchone()[0]
-        scan={"started":started,"roots":json.loads(roots),"complete":bool(complete),
-              "walk_errors":errors,"index_complete":bool(index_complete),"skipped":skipped,
+        scan={"run":run_id,"started":started,"roots":json.loads(roots),"complete":bool(complete),
+              "walk_errors":errors,"index_complete":bool(index_complete),"index_mode":scope,"index_coverage":index_coverage,"skipped":skipped,
               "checked":checked,"reused":reused,"files":sum(counts.values()),
               "size_bytes":sum(size for _,_,size in grouped),"flagged":flagged,
               "reviewed":reviewed,"pending_review":flagged-reviewed,"dvd_flagged":dvd_count,
@@ -1231,7 +1347,7 @@ def review_results(directory, args):
             elif selection=="reviewed":
                 where+=" AND "+ack
         elif selection=="unindexed":
-            where+=" AND "+(unindexed if index_complete else "0")
+            where+=" AND "+(unindexed if index_coverage else "0")
         elif selection=="dvd":
             where+=" AND "+dvd_sql
         elif selection=="timestamp":
@@ -1261,7 +1377,7 @@ def review_results(directory, args):
                          "dvd_group":display_path(folder) if folder else None,
                          "reviewed":bool(acknowledged),"reviewable":status in FLAG,
                          "key":raw.hex(),"token":result_token(mode,raw,stamp,status,detail,checked),
-                         "indexed":"yes" if indexed else "no" if index_complete else "unknown",
+                         "indexed":"yes" if indexed else "no" if index_absence_known(scope,index_complete,kind) else "unknown",
                          "links":links})
         return {"mode":mode,"scan":scan,"rows":rows,"matching":matching,"page":page,"page_size":limit,
                 "dvd_groups":[{"key":raw.hex(),"path":display_path(raw),"count":count,"pending":pending} for raw,count,pending in groups[:100]],
@@ -1305,7 +1421,7 @@ def media_worker(payload):
 def main(payload):
     args=payload.get("args") or {}
     action=args.get("action","full")
-    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","progress","reclassify_markers"} | set(RESUME_ACTIONS):
+    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers"} | set(RESUME_ACTIONS):
         raise ValueError("Unknown task action")
     conn=payload["server_connection"]
     config_dir=conn.get("Dir") or "/config"
@@ -1318,6 +1434,8 @@ def main(payload):
         return review_results(state_dir,args)
     if action=="set_review":
         return set_review(state_dir,args)
+    if action in ("set_reviews","set_matching_reviews"):
+        return bulk_review(state_dir,args)
     api=Stash(conn)
     general,settings=api.config()
     store=Store(state_dir)
@@ -1353,8 +1471,11 @@ def main(payload):
                 gpus.append(gpu);log("Hardware decoder available: "+gpu)
             else:
                 log("Selected GPU unavailable, using remaining selected devices or software: "+gpu+" — "+detail,"w")
-        result=scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=not bool(settings.get("sequentialIndex",False)),gpus=tuple(gpus),devices=devices,patterns=patterns,requested=requested)
-        if action not in RESUME_ACTIONS and action!="quick" and settings.get("tagAfterScan") and result and result["complete"] and result["index_complete"]:
+        index_mode=args.get("index_mode","full")
+        if index_mode not in INDEX_MODES:
+            raise ValueError("Invalid Stash cross-check mode")
+        result=scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=not bool(settings.get("sequentialIndex",False)),gpus=tuple(gpus),devices=devices,patterns=patterns,requested=requested,index_mode=index_mode)
+        if index_mode=="full" and action not in RESUME_ACTIONS and action!="quick" and settings.get("tagAfterScan") and result and result["complete"] and result["index_complete"]:
             result.update(apply_tags(store,api,bool(settings.get("tagPassed",False))))
         progress(1)
         return result

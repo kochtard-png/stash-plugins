@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.7
+# Media Integrity Checker v0.1.8
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -128,6 +128,49 @@ without enumerating or reading media. This job uses the normal Stash task
 queue and scan lock, so run it after any active integrity scan. It does
 not delete, change or acknowledge files. Existing inventories remain intact.
 
+## Select cross-check coverage per run (v0.1.8)
+
+The **Integrity → Submit a check** panel defaults to **Archive-aware — physical
+Stash files**. This uses Stash v0.32's `findFiles` API with
+`FileFilterType.zip_file: {modifier: IS_NULL}` at the database level, scoped
+to the configured scan roots. Only physical file records are fetched, including
+ZIP/CBZ files, loose media and other records; individual archive member entries
+are never paged through. A file record is not proof of a scene/image association.
+The results show indexed file IDs, not direct scene/image links. Missing indexed
+physical paths are still reconciled, and unindexed results refer to file
+records, not scene/image objects. Full checks still read the archive and
+validate its members' CRC without extracting; they do not decode the individual
+images. Quick checks only read bytes, as before.
+
+Other selectable modes:
+
+- **Full** — original scene and image object index (including ZIP members),
+  direct object links and optional tagging.
+- **Scenes only** — only scene entries, no image queries. Unmatched paths are
+  shown as unknown, not unindexed.
+- **Filesystem only** — no Stash index calls other than obtaining plugin
+  configuration. No missing indexed-only paths or unindexed determinations.
+  Physical files are still checked and existing results can be reused.
+
+The native Stash task buttons continue to default to full object coverage for
+backward compatibility. To switch cross-check mode without rebuilding the
+filesystem inventory, choose **reuse inventory, refresh Stash index**, then
+select the desired scope. If selecting filesystem only, **fast resume** also
+works using the completed filesystem inventory alone. A fast resume that
+reuses an index requires a completed snapshot of the same scope and roots.
+Refreshing/changing the scope replaces the prior index snapshot for that scan
+mode; it does not delete independent media verification results. A full object
+cross-check is required for both automatic and explicit Stash tagging.
+The progress panel differentiates file records and object counts, shows overall
+object progress when both totals are available, and records unique indexed
+paths and indexed-only paths once the cross-check finishes.
+
+The file filter and query fields are supported by the Stash v0.32.0 schema and
+SQLite implementation. Server response or filtering failures mark the index
+incomplete without falling back to the slow full member query. The archive-aware
+query was exercised against a mock API; actual performance depends on the live
+Stash database.
+
 ## Review results in Stash
 
 From v0.1.2, open **Integrity** in the top navigation, or **Media integrity results**
@@ -152,6 +195,26 @@ them. Changes to files become visible on the next scan, not immediately.
 The recorded status, CSV reports and optional tagging rules are unchanged.
 Acknowledging or reopening performs only a short SQLite write; no media,
 catalogue entries or tags are changed.
+
+### Bulk review and direct pagination (v0.1.8)
+
+Select reviewable rows with the checkboxes or **Select page**. Selections
+remain active when changing page, and are cleared when changing scan mode,
+filter, path search or DVD group. Mark selected reviewed or reopen selected;
+a confirmation is required. Selected operations are sent in batches of
+250 and check the saved result token for every finding. Changed results
+are skipped, and the UI reports the number updated.
+
+With **Needs review** or **Reviewed** selected, the optional **all matching**
+action applies to the current search (up to 10,000 findings). Confirmation
+captures the current run and matching count; the backend rejects stale counts
+or changed runs. This intentionally acknowledges all matching findings, not
+only the visible page. For larger sets, narrow the path search. These actions
+modify only the local review acknowledgement table, never the files, scanner
+results or Stash tags.
+
+Choose 25, 50, 100, 250 or 500 rows per page; use First, Previous, direct page
+number, Next or Last at either end of the table.
 
 ### Live scan progress
 
