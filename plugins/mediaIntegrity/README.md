@@ -514,3 +514,32 @@ The plugin uses the local Stash API for configuration, index cross-check and opt
 ## Testing
 
 The repository's tests use generated test media and a mock Stash API, not a live library. Test against a small isolated folder before a large production scan.
+
+
+### Resilient index checks (v0.1.20)
+
+Temporary read-only Stash index request failures (HTTP 408, 425, 429, 500,
+502, 503, 504, transport or invalid JSON) retry up to five times, with
+2, 4, 8, 16 and 32 second delays. Authentication and GraphQL application
+errors are not retried blindly. HTTP status, retry activity and final
+failure reason appear in the index progress panel.
+
+Index pages of 500 entries are committed atomically with their page
+number, count and boundary digest. After an interrupted scan, choose
+**Full/Quick — resume index only** to reuse the compatible checkpoint
+for the saved run, scope and roots. A changed count or boundary requires
+an explicit restart. Stash's offset-based API has no transactional
+snapshot; changes elsewhere in the catalog with the same count can
+still evade boundary verification. Avoid concurrent catalog changes
+where possible; restart the index for the freshest coverage.
+
+Pre-v0.1.20 saved index checkpoints lack the page digest and require a
+one-time **Full/Quick — restart index only**. This rebuilds index links
+without walking folders or reading media, keeping existing integrity
+results and manual review acknowledgements. Index-only tasks use the
+saved scan scope and roots; they cannot change scope. Newly discovered
+indexed paths without media records remain pending. Use the appropriate
+fast resume to check those paths, including missing files, and any
+unfinished or changed physical files. Index completion alone does not
+imply all media files have been validated. Run index-only maintenance
+after the active media scan stops or completes.

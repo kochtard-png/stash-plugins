@@ -1,6 +1,6 @@
 name: Media Integrity Checker
 description: Configure and start checks from the Integrity page. Native Stash scan tasks use CPU-only defaults.
-version: 0.1.19
+version: 0.1.20
 url: https://github.com/kochtard-png/stash-plugins
 settings:
   roots:
@@ -110,3 +110,19 @@ tasks:
     description: Update saved empty marker and qBittorrent placeholder classifications and regenerate reports without reading media or enumerating folders.
     defaultArgs:
       action: reclassify_markers
+  - name: Full — resume index only
+    description: Continue the current full-scan index from a compatible committed page. No media reads or enumeration.
+    defaultArgs:
+      action: resume_index_full
+  - name: Quick — resume index only
+    description: Continue the current quick-scan index from a compatible committed page. No media reads or enumeration.
+    defaultArgs:
+      action: resume_index_quick
+  - name: Full — restart index only
+    description: Refresh the full-scan index from the beginning using saved roots and scope. Retain media results.
+    defaultArgs:
+      action: restart_index_full
+  - name: Quick — restart index only
+    description: Refresh the quick-scan index from the beginning using saved roots and scope. Retain media results.
+    defaultArgs:
+      action: restart_index_quick

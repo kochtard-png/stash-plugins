@@ -24,6 +24,7 @@ import sys
 import time
 import tempfile
 import urllib.request
+import urllib.error
 import zipfile
 from pathlib import Path
 
@@ -115,6 +116,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
+class StashConnectionError(RuntimeError):
+    def __init__(self,message,retryable=False):
+        super().__init__(message)
+        self.retryable=retryable
+
+
 class Stash:
     def __init__(self, connection):
         self.connection=connection
@@ -139,8 +146,14 @@ class Stash:
         try:
             with self.opener.open(req, timeout=120) as response:
                 result = json.load(response)
-        except (OSError, ValueError, http.client.HTTPException) as e:
-            raise RuntimeError("Stash API connection failed: " + type(e).__name__) from None
+        except urllib.error.HTTPError as e:
+            code=e.code
+            e.close()
+            raise StashConnectionError(f"Stash API HTTP {code}",code in (408,425,429,500,502,503,504)) from None
+        except (OSError, http.client.HTTPException) as e:
+            raise StashConnectionError("Stash API connection failed: "+type(e).__name__,True) from None
+        except ValueError:
+            raise StashConnectionError("Stash API returned invalid JSON",True) from None
         if result.get("errors"):
             # Never log a full response or session credentials.
             raise RuntimeError("Stash GraphQL error: " + clean(result["errors"][0].get("message","unknown")))
@@ -153,7 +166,7 @@ class Stash:
         config = data["configuration"]
         return config["general"], (config.get("plugins") or {}).get(PLUGIN, {}) or {}
 
-    def objects(self, kind, roots, on_count=None, include_tags=True):
+    def object_page(self, kind, roots, page, include_tags=True):
         # Stash v0.32 supports path MATCHES_REGEX on both scene and image filters.
         # Match an absolute directory boundary, not just a substring; escape
         # regex metacharacters (Go regexp accepts the standard escaped syntax).
@@ -175,19 +188,20 @@ class Stash:
         if not include_tags: query=query.replace(" tags{id name}","")
         file_scope={"path":scope}
         if kind=="file": file_scope["zip_file"]={"modifier":"IS_NULL"}
-        page = 1
+        data=self.gql(query, {"filter":{"page":page,"per_page":500,"sort":"id","direction":"ASC"},
+                              "scope":file_scope})[key]
+        return data["count"],data[items]
+
+    def objects(self,kind,roots,on_count=None,include_tags=True):
+        page=1
         while True:
-            data = self.gql(query, {"filter":{"page":page,"per_page":500,"sort":"id","direction":"ASC"},
-                                    "scope":file_scope})[key]
-            if page == 1:
-                if on_count: on_count(data["count"])
-                log(f"Stash index: {data['count']:,} {kind} entries matching scan roots")
-            batch = data[items]
-            for obj in batch:
-                yield obj
-            if not batch or page*500 >= data["count"]:
-                break
-            page += 1
+            count,batch=self.object_page(kind,roots,page,include_tags)
+            if page==1:
+                if on_count: on_count(count)
+                log(f"Stash index: {count:,} {kind} entries matching scan roots")
+            yield from batch
+            if not batch or page*500>=count: break
+            page+=1
 
     def find_tag(self, name, create=True):
         data = self.gql("""query($name:String!){findTags(tag_filter:{name:{value:$name,modifier:EQUALS}},filter:{per_page:100}){tags{id name}}}""", {"name":name})
@@ -867,7 +881,8 @@ def scan_progress_results(directory):
                 idx=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
                 if idx:
                     index=json.loads(idx[0])
-                    if index["phase"]=="running" and (not active or (state.get("parallel_index") and not scan_lock_held(directory,mode,"index"))):
+                    index_active=scan_lock_held(directory,mode,"index")
+                    if index["phase"]=="running" and not (index_active or (active and not state.get("parallel_index"))):
                         index["phase"]="interrupted"
                     end=result["server_time"] if index["phase"]=="running" else index.get("finished") or index["updated"]
                     index["elapsed"]=max(0,end-index["started"])
@@ -875,10 +890,12 @@ def scan_progress_results(directory):
                     total=index["totals"].get(index["kind"])
                     done=index["counts"].get(index["kind"],0)
                     duration=max(0,end-index.get("kind_started",end))
+                    session_done=done-index.get("kind_start_count",0)
                     index["kind_total"]=total
                     planned=index.get("kinds",["scene","image"])
                     index["total"]=sum(index["totals"][k] for k in planned) if all(k in index["totals"] for k in planned) else None
-                    index["eta_seconds"]=round(max(0,total-done)*duration/done) if index["phase"]=="running" and total is not None and done>=100 and duration>=30 else None
+                    index["eta_seconds"]=round(max(0,total-done)*duration/session_done) if index["phase"]=="running" and total is not None and session_done>=100 and duration>=30 else None
+                    index["active"]=index_active or (active and index["phase"]=="running")
                     state["index_progress"]=index
             result["scans"][mode]=state
         return result
@@ -1015,66 +1032,173 @@ def inventory(store, roots, api, mode, run, telemetry, skip_files=False, skip_in
     return skipped,errors,index_complete
 
 
-def index_phase(db,api,mode,run,roots,index_mode="full"):
-    """Fetch Stash objects outside write transactions; commit bounded batches."""
+INDEX_CHECKPOINT_VERSION=1
+
+def index_page_digest(batch):
+    return hashlib.sha256(json.dumps(batch,sort_keys=True,ensure_ascii=True,separators=(",",":")).encode()).hexdigest()
+
+def index_phase(db,api,mode,run,roots,index_mode="full",resume=False):
+    """Commit each complete API page with its cursor and boundary digest."""
     kinds={"full":("scene","image"),"archive":("file",),"scenes":("scene",)}[index_mode]
     state=dict(phase="running",kind=kinds[0],counts={k:0 for k in kinds},totals={},kinds=list(kinds),
-               scope=index_mode,unique_paths=0,archive_paths=0,started=time.time(),kind_started=time.time(),finished=None)
+               scope=index_mode,unique_paths=0,archive_paths=0,started=time.time(),kind_started=time.time(),finished=None,
+               checkpoint_version=INDEX_CHECKPOINT_VERSION,pages={},anchors={},completed_kinds=[],retries=0,
+               roots=list(roots))
+    if resume:
+        saved=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+        if not saved: raise ValueError("No saved index checkpoint; use Restart index cross-check")
+        old=json.loads(saved[0])
+        if old.get("checkpoint_version")!=INDEX_CHECKPOINT_VERSION or old.get("scope")!=index_mode or old.get("roots")!=list(roots):
+            raise ValueError("Saved index checkpoint predates resumable pages or has different roots/scope; use Restart index cross-check")
+        state=old
+        state.update(phase="running",finished=None,error=None,retry=None,resumed=True)
     resolved=[(root,os.path.realpath(root)) for root in roots]
     def checkpoint():
         state["updated"]=time.time()
         db.execute("INSERT OR REPLACE INTO index_progress VALUES(?,?,?)",(mode,run,json.dumps(state)))
     checkpoint();db.commit()
+    def fetch(kind,page):
+        for attempt in range(6):
+            try:
+                count,batch=api.object_page(kind,roots,page,include_tags=False)
+                state["retry"]=None
+                return count,batch
+            except StashConnectionError as exc:
+                if not exc.retryable or attempt==5: raise
+                delay=2**(attempt+1)
+                state["retries"]+=1
+                state["retry"]={"attempt":attempt+1,"max":5,"delay":delay,"reason":str(exc),"page":page,"kind":kind}
+                checkpoint();db.commit()
+                log(f"Index request {kind} page {page}: {exc}; retry {attempt+1}/5 in {delay}s","w")
+                time.sleep(delay)
+    def add_batch(kind,batch):
+        links=[];paths=[]
+        for obj in batch:
+            for path in paths_of(obj,kind):
+                if not any(inside(path,root) and os.path.realpath(path)==os.path.join(real,os.path.relpath(path,root)) for root,real in resolved):
+                    continue
+                raw=os.fsencode(path)
+                links.append((mode,run,raw,kind,str(obj["id"])))
+                if not os.path.islink(path):
+                    paths.append((mode,raw))
+                    if kind=="file" and classify(raw)=="archive": state["archive_paths"]+=1
+        if links: db.executemany("INSERT OR IGNORE INTO links VALUES(?,?,?,?,?)",links)
+        if paths: state["unique_paths"]+=db.executemany("INSERT OR IGNORE INTO inventory_parts VALUES(?,?,1)",paths).rowcount
+        state["counts"][kind]+=len(batch)
     try:
         for kind in kinds:
-            state.update(kind=kind,kind_started=time.time())
+            state.update(kind=kind,kind_started=time.time(),kind_start_count=state["counts"][kind])
             checkpoint();db.commit()
-            links=[]; paths=[]
-            def flush():
-                if links: db.executemany("INSERT OR IGNORE INTO links VALUES(?,?,?,?,?)",links)
-                if paths:
-                    state["unique_paths"]+=db.executemany("INSERT OR IGNORE INTO inventory_parts VALUES(?,?,1)",paths).rowcount
+            if isinstance(api,Stash):
+                # Verify the last committed page and count before using an offset.
+                # Stash does not supply a transactional snapshot: catalog edits
+                # elsewhere can still evade this consistency check.
+                last=state["pages"].get(kind,0)
+                if resume and last:
+                    count,batch=fetch(kind,last)
+                    if count!=state["totals"][kind] or index_page_digest(batch)!=state["anchors"][kind]:
+                        raise RuntimeError("Stash index changed since checkpoint; restart index cross-check")
+                if kind in state["completed_kinds"]: continue
+                page=last+1
+                while True:
+                    count,batch=fetch(kind,page)
+                    if kind not in state["totals"]:
+                        state["totals"][kind]=count
+                        log(f"Stash index: {count:,} {kind} entries matching scan roots")
+                    if count!=state["totals"][kind] or len(batch)!=max(0,min(500,count-(page-1)*500)):
+                        raise RuntimeError("Stash index changed during pagination; restart index cross-check")
+                    add_batch(kind,batch)
+                    state["pages"][kind]=page
+                    state["anchors"][kind]=index_page_digest(batch)
+                    done=page*500>=count
+                    if done: state["completed_kinds"].append(kind)
+                    checkpoint();db.commit()
+                    n=state["counts"][kind]
+                    if n%1000==0 or done: log(f"Cross-checked {n:,} Stash {kind} entries")
+                    if done: break
+                    page+=1
+            else:
+                # In-process test/adaptor iterators lack page cursors.
+                if resume: raise ValueError("Index source does not support resuming")
+                batch=[]
+                for obj in api.objects(kind,roots):
+                    batch.append(obj)
+                    if len(batch)==500:
+                        add_batch(kind,batch);checkpoint();db.commit();batch=[]
+                add_batch(kind,batch)
+                state["totals"][kind]=state["counts"][kind]
+                state["completed_kinds"].append(kind)
                 checkpoint();db.commit()
-                links.clear();paths.clear()
-            def count(n):
-                state["totals"][kind]=n
-                checkpoint();db.commit()
-            objects=api.objects(kind,roots,on_count=count,include_tags=False) if isinstance(api,Stash) else api.objects(kind,roots)
-            for obj in objects:
-                for path in paths_of(obj,kind):
-                    if not any(inside(path,root) and os.path.realpath(path)==os.path.join(real,os.path.relpath(path,root)) for root,real in resolved):
-                        continue
-                    raw=os.fsencode(path)
-                    links.append((mode,run,raw,kind,str(obj["id"])))
-                    if not os.path.islink(path):
-                        paths.append((mode,raw))
-                        if kind=="file" and classify(raw)=="archive": state["archive_paths"]+=1
-                state["counts"][kind]+=1
-                n=state["counts"][kind]
-                if n%500==0 or len(links)>=2000 or time.time()-state["updated"]>=2:
-                    flush()
-                    if n%1000==0: log(f"Cross-checked {n:,} Stash {kind} entries")
-            state["totals"][kind]=max(state["counts"][kind],state["totals"].get(kind,0))
-            flush()
         state["indexed_only_paths"]=db.execute("""SELECT COUNT(*) FROM inventory_parts i WHERE i.mode=? AND i.source=1
             AND NOT EXISTS(SELECT 1 FROM inventory_parts p WHERE p.mode=i.mode AND p.source=0 AND p.path=i.path)""",(mode,)).fetchone()[0]
-        state.update(phase="done",finished=time.time())
+        state.update(phase="done",finished=time.time(),retry=None,error=None)
         db.execute("UPDATE inventory_cache SET index_at=? WHERE mode=?",(now(),mode))
         db.execute("INSERT OR REPLACE INTO index_cache_scope VALUES(?,?)",(mode,index_mode))
         db.execute("UPDATE runs SET index_complete=1 WHERE mode=? AND run=?",(mode,run))
         checkpoint();db.commit()
         return True
     except BaseException as exc:
-        # An unfinished batch is rolled back; never claim a partial index is reusable.
         db.rollback()
         saved=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
         if saved: state=json.loads(saved[0])
-        state.update(phase="interrupted" if isinstance(exc,KeyboardInterrupt) else "failed",finished=time.time())
+        state.update(phase="interrupted" if isinstance(exc,KeyboardInterrupt) else "failed",finished=time.time(),retry=None,error=clean(exc,500))
         checkpoint();db.commit()
         if isinstance(exc,KeyboardInterrupt): raise
         log("Index cross-check incomplete; filesystem scan will continue: "+clean(exc),"w")
         return False
 
+
+def index_only(store,api,mode,restart=False):
+    """Preserve scan identity and media results; refresh only index associations."""
+    db=store.db
+    row=db.execute("SELECT run,roots,index_complete FROM runs WHERE mode=?",(mode,)).fetchone()
+    if not row: raise ValueError("Run a media check first to establish the scan roots")
+    run,roots_json,complete=row
+    roots=json.loads(roots_json)
+    scope=run_index_mode(db,mode,run)
+    if scope=="none": raise ValueError("Saved scan has no Stash index scope; run a check with cross-check enabled")
+    cache=db.execute("SELECT roots,physical_at,legacy FROM inventory_cache WHERE mode=?",(mode,)).fetchone()
+    if not cache or json.loads(cache[0])!=roots or not cache[1] or cache[2]:
+        raise ValueError("A complete separate filesystem inventory is required")
+    if not all(os.path.isdir(root) for root in roots): raise ValueError("Saved scan roots are not all available")
+    if complete and not restart: raise ValueError("Index cross-check already complete; use Restart index cross-check to refresh")
+    if not restart:
+        saved=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+        meta=json.loads(saved[0]) if saved else {}
+        if meta.get("checkpoint_version")!=INDEX_CHECKPOINT_VERSION or meta.get("scope")!=scope or meta.get("roots")!=roots:
+            raise ValueError("This saved index has no compatible page checkpoint; use Restart index cross-check once")
+    with open(os.path.join(store.directory,mode+"-index.lock"),"a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        db.execute("UPDATE runs SET index_complete=0 WHERE mode=? AND run=?",(mode,run))
+        db.execute("UPDATE inventory_cache SET index_at=NULL WHERE mode=?",(mode,))
+        db.execute("DELETE FROM index_cache_scope WHERE mode=?",(mode,))
+        if restart:
+            db.execute("DELETE FROM links WHERE mode=?",(mode,))
+            db.execute("DELETE FROM inventory_parts WHERE mode=? AND source=1",(mode,))
+            db.execute("DELETE FROM index_progress WHERE mode=? AND run=?",(mode,run))
+        db.commit()
+        ok=index_phase(db,api,mode,run,roots,scope,resume=not restart)
+        # Leave newly indexed paths unvalidated: next ordinary fast resume
+        # merges the cached inventories and checks only unfinished/changed files.
+        pending=db.execute("""SELECT COUNT(*) FROM inventory_parts i WHERE i.mode=? AND i.source=1
+            AND NOT EXISTS(SELECT 1 FROM records r WHERE r.mode=i.mode AND r.seen=? AND r.path=i.path)""",(mode,run)).fetchone()[0]
+        row=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+        state=json.loads(row[0]);state["pending_media"]=pending
+        db.execute("UPDATE index_progress SET state=? WHERE mode=? AND run=?",(json.dumps(state),mode,run))
+        if ok and pending:
+            db.execute("UPDATE runs SET completed=0 WHERE mode=? AND run=?",(mode,run))
+        scan_row=db.execute("SELECT state FROM scan_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+        if scan_row:
+            scan_state=json.loads(scan_row[0])
+            if ok and pending and scan_state.get("phase")=="done":
+                scan_state["phase"]="incomplete"
+                scan_state["total"]=scan_state["checked"]+scan_state["reused"]+pending
+                scan_state["reconciling"]=True
+            scan_state["index_at"]=db.execute("SELECT index_at FROM inventory_cache WHERE mode=?",(mode,)).fetchone()[0]
+            scan_state["index_reused"]=False
+            db.execute("UPDATE scan_progress SET state=? WHERE mode=? AND run=?",(json.dumps(scan_state),mode,run))
+        db.commit()
+        return {**store.export(mode),"indexed_pending_media":pending}
 
 def start_index_worker(store,api,mode,run,roots,index_mode="full"):
     # Separate process: the decoder launcher uses Linux preexec_fn and must
@@ -1419,7 +1543,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                 failed=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
                 meta=json.loads(failed[0]) if failed else dict(kind="file" if index_mode=="archive" else "scene",counts={},totals={},scope=index_mode,started=time.time(),kind_started=time.time())
                 if meta.get("phase") not in ("failed","interrupted"):
-                    meta.update(phase="failed",finished=time.time(),updated=time.time())
+                    meta.update(phase="failed",finished=time.time(),updated=time.time(),error=f"Index worker exited with code {code}")
                     db.execute("INSERT OR REPLACE INTO index_progress VALUES(?,?,?)",(mode,run,json.dumps(meta)))
                 log("Stash index incomplete; processing any indexed paths already discovered","w")
             index_at=db.execute("SELECT index_at FROM inventory_cache WHERE mode=?",(mode,)).fetchone()[0]
@@ -2291,7 +2415,7 @@ def media_worker(payload):
 def main(payload):
     args=payload.get("args") or {}
     action=args.get("action","full")
-    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review","review_media","folders","archive_findings"} | set(RESUME_ACTIONS):
+    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review","review_media","folders","archive_findings","resume_index_full","resume_index_quick","restart_index_full","restart_index_quick"} | set(RESUME_ACTIONS):
         raise ValueError("Unknown task action")
     conn=payload["server_connection"]
     config_dir=conn.get("Dir") or "/config"
@@ -2311,6 +2435,10 @@ def main(payload):
     if action in ("set_reviews","set_matching_reviews"):
         return bulk_review(state_dir,args)
     api=Stash(conn)
+    if action in ("resume_index_full","resume_index_quick","restart_index_full","restart_index_quick"):
+        store=Store(state_dir)
+        try: return index_only(store,api,action.rsplit("_",1)[1],restart=action.startswith("restart"))
+        finally: store.close()
     general,settings=api.config()
     if action=="review_media":
         return review_media(state_dir,args,settings)
