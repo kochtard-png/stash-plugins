@@ -216,6 +216,32 @@ class Check(unittest.TestCase):
         self.assertEqual(rows["faststart.mp4"],"DECODE_OK")
         self.assertEqual(rows["tail-cut.mp4"],"DECODE_REVIEW")
 
+    def test_priority_worker_with_index_reconciliation(self):
+        self.images.append({"id":"6","visual_files":[{"path":str(self.pic/"missing.zip"/"x.jpg"),
+            "zip_file":{"path":str(self.pic/"missing.zip")}}],"tags":[]})
+        result,logs=self.run_plugin("full",gpu_mode="cpu",archive_worker=True)
+        self.assertTrue(result["complete"])
+        self.assertTrue(result["index_complete"])
+        self.assertEqual(result["files"],10)
+        self.assertEqual(result["results"]["MISSING"],2)
+        self.assertEqual(result["results"]["ARCHIVE_CRC_OK"],1)
+        self.assertIn("Reconciling inventory: 2 additional indexed paths",logs)
+        progress,_=self.run_plugin("progress")
+        state=progress["scans"]["full"]
+        self.assertEqual(state["checked"],10)
+        self.assertEqual(state["decoder_counts"]["archive_crc"],1)
+        self.assertEqual(state["video_workers"],["cpu"])
+        self.assertIsNone(state["archive_active"])
+        rows=self.csv("full-all-files.csv")
+        self.assertEqual(len({row["path"] for row in rows}),10)
+        self.run_plugin("full",gpu_mode="cpu",archive_worker=True)
+        progress,_=self.run_plugin("progress")
+        self.assertEqual(progress["scans"]["full"]["reused"],8)
+        self.assertEqual(progress["scans"]["full"]["checked"],2)
+        self.run_plugin("quick",archive_worker=True)
+        progress,_=self.run_plugin("progress")
+        self.assertFalse(progress["scans"]["quick"]["archive_worker"])
+
     def test_full_quick_resume_retry_tags(self):
         output,logs=self.run_plugin("full")
         self.assertTrue(output["complete"])

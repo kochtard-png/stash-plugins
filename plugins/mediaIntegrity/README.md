@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.11
+# Media Integrity Checker v0.1.12
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -100,6 +100,36 @@ The decoder and cross-check choices are independent. The submission summary
 shows the exact settings before queueing; progress shows the recorded settings
 for the run itself. The launcher disables new submissions while it detects an
 active integrity scan. Stash Settings task shortcuts remain CPU-only.
+
+## Independent video workers (v0.1.12)
+
+Select CPU, Intel and NVIDIA independently in the Integrity launch form.
+When CPU and at least one available GPU are selected, one dedicated CPU
+video worker joins the selected GPU workers (up to three video files in
+parallel). CPU-only retains its original sequential software media pass unless the ZIP-priority worker is enabled.
+The main media pass handles images, audio and archives as inventory order
+allows. The Stash index worker is unchanged. The available video workers,
+CPU video progress and CPU video success count are reported separately from
+the main CPU media pass. The configured decoder threads apply to each
+software decoding attempt. GPU fallback may add software decode load in
+addition to the dedicated CPU worker; no unselected GPU is used. The
+original four task argument values remain compatible, with additional
+gpu_mode values cpu_intel, cpu_nvidia and all. Reusing saved results may
+skip compatible files; a fresh full check exercises each selected worker.
+
+The optional ZIP-priority CPU worker is off by default. It uses bounded
+archive/video/other lanes from the existing inventory, prioritises ZIP/CBZ
+validation and then takes videos in software when all archive work in the
+current inventory phase is exhausted. The same priority applies to newly
+discovered indexed-only paths in reconciliation. The flexible worker has
+its own progress panel, archive-pass and video-assist counters. With this
+option enabled, the main media pass can launch longer non-video jobs
+independently; small files remain inline to avoid a process per image.
+CPU-only plus ZIP-priority starts a dedicated CPU video worker. The option
+does not apply to quick readability checks. There is no extra filesystem
+enumeration or persisted work queue; lane selection can incur extra SQLite
+inventory reads. GPU fallback can temporarily increase CPU demand; avoid
+enabling more workers than your host can comfortably support.
 
 ## Live worker progress (v0.1.11)
 

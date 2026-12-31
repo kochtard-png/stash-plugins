@@ -8,6 +8,8 @@ import sys
 import subprocess
 import time
 import unittest
+import zipfile
+from unittest.mock import patch
 
 spec=importlib.util.spec_from_file_location("integrity_gpu",Path(__file__).resolve().parents[1]/"plugins/mediaIntegrity/mediaIntegrity.py")
 p=importlib.util.module_from_spec(spec)
@@ -29,12 +31,13 @@ class GPUWorkers(unittest.TestCase):
         self.probe.chmod(0o755)
         self.decoder=self.base/"decoder"
         self.decoder.write_text('''#!/usr/bin/env python3
-import sys,time
+import sys,time,json,sqlite3
 from pathlib import Path
 args=sys.argv[1:]
 root=Path(__file__).parent
 if "-init_hw_device" in args: sys.exit(0)
 name=Path(args[args.index("-i")+1]).name
+method="cpu"
 if "-hwaccel" in args:
     method=args[args.index("-hwaccel")+1]
     assert args[args.index("-hwaccel_output_format")+1]==method
@@ -49,6 +52,20 @@ if "-hwaccel" in args:
         while not (root/("started-"+other)).exists() and time.monotonic()<end: time.sleep(.02)
         if not (root/("started-"+other)).exists():
             print("No parallel peer",file=sys.stderr);sys.exit(1)
+if name.startswith("triple"):
+    (root/("triple-"+method)).touch()
+    end=time.monotonic()+5
+    while time.monotonic()<end:
+        if all((root/("triple-"+m)).exists() for m in ("vaapi","cuda","cpu")):
+            with sqlite3.connect(str(root/"state"/"integrity.sqlite3")) as db:
+                row=db.execute("SELECT state FROM scan_progress WHERE mode='full'").fetchone()
+                state=json.loads(row[0])
+                if state.get("cpu_video_active") and len(state.get("gpu_active",{}))==2:
+                    (root/("observed-"+method)).touch()
+        if all((root/("observed-"+m)).exists() for m in ("vaapi","cuda","cpu")): break
+        time.sleep(.02)
+    else:
+        print("Missing simultaneous CPU and GPU assignments",file=sys.stderr);sys.exit(1)
 print("frame=30\\nout_time_us=1000000\\nprogress=end")
 ''')
         self.decoder.chmod(0o755)
@@ -57,9 +74,9 @@ print("frame=30\\nout_time_us=1000000\\nprogress=end")
     def add(self,name,data=b"readable"):
         path=self.root/name;path.write_bytes(data);return path
 
-    def scan(self,action="full",gpus=(),patterns=None):
+    def scan(self,action="full",gpus=(),patterns=None,cpu_video=False,archive_worker=False):
         return p.scan(self.store,[str(self.root)],API(),action,str(self.probe),str(self.decoder),
-                      2,0,gpus=gpus,devices=self.devices,patterns=patterns)
+                      2,0,gpus=gpus,devices=self.devices,patterns=patterns,cpu_video=cpu_video,archive_worker=archive_worker)
 
     def test_both_workers_fallback_and_cpu_recheck(self):
         self.add("pair1.mp4");self.add("pair2.mp4");self.add("zfallback.mp4")
@@ -79,6 +96,74 @@ print("frame=30\\nout_time_us=1000000\\nprogress=end")
         state=p.scan_progress_results(self.store.directory)["scans"]["full"]
         self.assertEqual(state["checked"],2)
         self.assertEqual(state["reused"],3)
+
+    def test_three_parallel_video_workers(self):
+        for i in range(3): self.add(f"triple{i}.mp4")
+        result=self.scan(gpus=("intel","nvidia"),cpu_video=True)
+        self.assertEqual(result["results"],{"DECODE_OK":1,"DECODE_OK_CUDA":1,"DECODE_OK_VAAPI":1})
+        state=p.scan_progress_results(self.store.directory)["scans"]["full"]
+        self.assertEqual(set(state["video_requested"]),{"cpu","intel","nvidia"})
+        self.assertEqual(set(state["video_workers"]),{"cpu","intel","nvidia"})
+        self.assertEqual(state["decoder_counts"],{"intel":1,"nvidia":1,"cpu_video":1})
+        self.assertEqual(state["gpu_active"],{})
+        self.assertIsNone(state["cpu_video_active"])
+
+    def test_zip_priority_overlap_video_assist_and_resume(self):
+        for name in ("z-gallery.ZIP","a-gallery.cbz"):
+            with zipfile.ZipFile(self.root/name,"w") as z:
+                z.writestr("entry.txt","hello")
+        for i in range(5): self.add(f"video{i}.mp4")
+        self.add("other.txt",b"other")
+        # A child wrapper uses the real media checker, plus a deterministic
+        # barrier proving that ZIP and video tasks coexist and that the ZIP
+        # worker takes a video only after both archives have passed.
+        wrapper=self.base/"worker.py"
+        wrapper.write_text(f"""
+import importlib.util,json,sys,time
+from pathlib import Path
+spec=importlib.util.spec_from_file_location("plugin",{str(Path(p.__file__).resolve())!r})
+p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
+payload=json.load(sys.stdin)
+slot=payload["telemetry"][3]
+kind=payload["args"][1]
+root=Path({str(self.base)!r})
+def wait_for(predicate):
+    end=time.monotonic()+8
+    while not predicate() and time.monotonic()<end: time.sleep(.02)
+    if not predicate(): raise RuntimeError("Scheduling overlap or priority not observed")
+if slot=="archive" and kind=="archive":
+    wait_for(lambda: (root/"video-active").exists())
+    result=p.media_worker(payload)
+    assert result[0]=="ARCHIVE_CRC_OK"
+    (root/("passed-"+Path(payload["args"][0]).suffix.lower())).touch()
+elif slot=="archive" and kind=="video":
+    assert (root/"passed-.zip").exists() and (root/"passed-.cbz").exists()
+    (root/"archive-assisted").touch()
+    result=p.media_worker(payload)
+elif kind=="video":
+    (root/"video-active").touch()
+    wait_for(lambda: (root/"archive-assisted").exists())
+    result=p.media_worker(payload)
+else:
+    result=p.media_worker(payload)
+print(json.dumps(result),flush=True)
+""")
+        with patch.object(p,"__file__",str(wrapper)):
+            result=self.scan(gpus=("intel",),cpu_video=True,archive_worker=True)
+            state=p.scan_progress_results(self.store.directory)["scans"]["full"]
+            self.assertEqual(state["checked"],8)
+            self.assertEqual(result["results"]["ARCHIVE_CRC_OK"],2)
+            self.assertEqual(state["decoder_counts"]["archive_crc"],2)
+            self.assertGreaterEqual(state["decoder_counts"]["archive_video"],1)
+            self.assertTrue(state["archive_worker"])
+            self.assertIsNone(state["archive_active"])
+            self.assertEqual(state["gpu_active"],{})
+            self.assertIsNone(state["cpu_video_active"])
+            self.assertTrue((self.base/"archive-assisted").exists())
+            self.scan(gpus=("intel",),cpu_video=True,archive_worker=True)
+            resumed=p.scan_progress_results(self.store.directory)["scans"]["full"]
+            self.assertEqual(resumed["checked"],0)
+            self.assertEqual(resumed["reused"],8)
 
     def test_nvdec_native_formats_and_unknown_fallback(self):
         path=self.add("tenbit.mp4")

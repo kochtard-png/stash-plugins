@@ -34,6 +34,9 @@ ARCHIVES = {"zip", "cbz"}
 GPU_OK = {"DECODE_OK_VAAPI", "DECODE_OK_CUDA"}
 GOOD = {"DECODE_OK", "ARCHIVE_CRC_OK", "READ_OK_UNVERIFIED", "IGNORED_MARKER"} | GPU_OK
 INDEX_MODES = {"full","archive","scenes","none"}
+# The original four values remain compatible with older queued/native tasks.
+VIDEO_MODES = {"cpu":("cpu",),"intel":("intel",),"nvidia":("nvidia",),"both":("intel","nvidia"),
+               "cpu_intel":("cpu","intel"),"cpu_nvidia":("cpu","nvidia"),"all":("cpu","intel","nvidia")}
 DEFAULT_MARKERS = ".nogallery;.nomedia;.DS_Store;Thumbs.db"
 FLAG = {"ZERO_BYTES", "UNREADABLE", "PROBE_REVIEW", "DECODE_REVIEW", "UNSUPPORTED_MEDIA",
         "DECODE_TIMEOUT", "CHANGED", "STAT_ERROR", "MISSING", "ARCHIVE_REVIEW"}
@@ -715,6 +718,10 @@ def scan_progress_results(directory):
                 if anchor: state["media_elapsed"]+=max(0,end-anchor)
                 state["gpu_active"]={gpu:worker_progress_snapshot(directory,mode,run,gpu,job)
                     for gpu,job in state.get("gpu_active",{}).items() if gpu in ("intel","nvidia")}
+                if state.get("archive_active"):
+                    state["archive_active"]=worker_progress_snapshot(directory,mode,run,"archive",state["archive_active"])
+                if state.get("cpu_video_active"):
+                    state["cpu_video_active"]=worker_progress_snapshot(directory,mode,run,"cpu_video",state["cpu_video_active"])
                 if state.get("cpu_active"):
                     state["cpu_active"]=worker_progress_snapshot(directory,mode,run,"cpu",state["cpu_active"])
             state["eta_seconds"]=None
@@ -969,7 +976,7 @@ def index_worker_main(payload):
         db.close()
 
 
-def inventory_batches(db,mode,run,remaining_only=False,batch_size=500):
+def inventory_batches(db,mode,run,remaining_only=False,batch_size=500,lane=None):
     """Keyset batches close each read cursor before either process writes."""
     last=None
     while True:
@@ -979,6 +986,8 @@ def inventory_batches(db,mode,run,remaining_only=False,batch_size=500):
         if remaining_only:
             where.append("NOT EXISTS (SELECT 1 FROM records r WHERE r.mode=? AND r.path=i.path AND r.seen=?)")
             params.extend((mode,run))
+        if lane is not None:
+            where.append("integrity_lane(i.path)=?");params.append(lane)
         sql="SELECT i.path FROM inventory i"+(" WHERE "+" AND ".join(where) if where else "")+" ORDER BY i.path LIMIT ?"
         batch=db.execute(sql,[*params,batch_size]).fetchall()
         if not batch: return
@@ -986,7 +995,7 @@ def inventory_batches(db,mode,run,remaining_only=False,batch_size=500):
         yield from batch
 
 
-def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=None,gpus=(),devices=None,patterns=None,requested=None,index_mode="full"):
+def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=None,gpus=(),devices=None,patterns=None,requested=None,index_mode="full",cpu_video=False,archive_worker=False):
     mode,skip_files,skip_index=RESUME_ACTIONS.get(action,("quick" if action=="quick" else "full",False,False))
     if index_mode not in INDEX_MODES: raise ValueError("Invalid Stash cross-check mode")
     if index_mode=="none": skip_index=False
@@ -995,10 +1004,10 @@ def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=None,gpu
     # Separate from the global task lock, so export/tag tasks cannot look like scans.
     with open(os.path.join(store.directory,mode+"-progress.lock"),"a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        return scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files,skip_index,parallel,gpus,devices,patterns,requested,index_mode)
+        return scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files,skip_index,parallel,gpus,devices,patterns,requested,index_mode,cpu_video,archive_worker)
 
 
-def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files=False,skip_index=False,parallel=False,gpus=(),devices=None,patterns=None,requested=None,index_mode="full"):
+def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files=False,skip_index=False,parallel=False,gpus=(),devices=None,patterns=None,requested=None,index_mode="full",cpu_video=False,archive_worker=False):
     db=store.db
     patterns=marker_patterns() if patterns is None else patterns
     if skip_files or skip_index:
@@ -1011,8 +1020,16 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
     db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?,0,0,0,0,0,0)",
                (mode,run,json.dumps(roots),now()))
     telemetry=ScanProgress(db,mode,run)
+    # CPU-only keeps its original single sequential media pass. When CPU is
+    # also selected with an available GPU, give it a dedicated video slot.
+    archive_worker=bool(archive_worker and mode=="full")
+    video_slots=tuple(gpus)+(("cpu_video",) if (cpu_video and gpus) or (archive_worker and not gpus) else ()) if mode=="full" else ()
+    requested_gpus=tuple(gpus if requested is None else requested)
+    video_requested=(("cpu",) if cpu_video or not requested_gpus else ())+requested_gpus if mode=="full" else ()
+    video_workers=tuple("cpu" if slot=="cpu_video" else slot for slot in video_slots) or (("cpu",) if mode=="full" else ())
     telemetry.update(inventory_reused=skip_files,index_reused=skip_index,parallel_index=parallel,index_mode=index_mode,action=action,roots=roots,
-                     gpu_mode=list(gpus),gpu_requested=list(gpus if requested is None else requested),gpu_active={},decoder_counts={})
+                     gpu_mode=list(gpus),gpu_requested=list(requested_gpus),gpu_active={},cpu_video_active=None,
+                     video_requested=list(video_requested),video_workers=list(video_workers),archive_worker=archive_worker,archive_active=None,decoder_counts={})
     db.commit()
     log("Scan roots: " + "; ".join(roots))
     progress(0)
@@ -1045,8 +1062,10 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
         counts=collections.Counter()
         def publish():
             active={gpu:{"path":display_path(job[1]),"size":job[2].st_size,"started":job[3],"token":job[4]} for gpu,job in pending.items()}
-            telemetry.update(gpu_active=active,decoder_counts=dict(counts))
-        def commit_result(raw,st,status,detail,reuse=False):
+            telemetry.update(gpu_active={slot:job for slot,job in active.items() if slot in ("intel","nvidia")},
+                             cpu_video_active=active.get("cpu_video"),archive_active=active.get("archive"),
+                             cpu_active=active.get("cpu"),decoder_counts=dict(counts))
+        def commit_result(raw,st,status,detail,reuse=False,slot=None):
             nonlocal checked,reused,flagged,checked_bytes,reused_bytes,last
             if reuse:
                 store.mark_reused(mode,raw,run,commit=False);reused+=1;reused_bytes+=st.st_size
@@ -1063,7 +1082,9 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                 elif "Software fallback from " in detail:
                     counts["fallback"]+=1
                 elif status=="DECODE_OK":
-                    counts["software"]+=1
+                    counts["cpu_video" if slot=="cpu_video" else "archive_video" if slot=="archive" else "software"]+=1
+                elif status=="ARCHIVE_CRC_OK" and slot=="archive":
+                    counts["archive_crc"]+=1
             if status in FLAG:
                 flagged+=1
                 if not reuse: log(f"{status}: {display_path(raw)} - {detail}","w")
@@ -1088,71 +1109,141 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                 status,detail=json.loads(out)
             except (ValueError,TypeError):
                 raise RuntimeError("Invalid media worker result; resume to retry unfinished files") from None
+            commit_result(raw,st,status,detail,slot=gpu)
+
+        def prepare(raw):
+            path=os.fsdecode(raw)
+            st=None
+            kind=classify(raw)
+            try:
+                if not any(inside(path,root) and os.path.realpath(path)==os.path.join(real,os.path.relpath(path,root)) for root,real in resolved_roots):
+                    status,detail="CHANGED","Path no longer resolves within its scan root without symlinks"
+                else:
+                    st=os.lstat(path)
+                if st is not None and not stat.S_ISREG(st.st_mode):
+                    status,detail="CHANGED","Not a regular file at check time"
+                    st=None
+            except FileNotFoundError:
+                status,detail="MISSING","Indexed or inventoried path now missing"
+            except OSError as exc:
+                status,detail="STAT_ERROR",clean(exc)
+            if st is None:
+                commit_result(raw,None,status,detail)
+                return None
+            stamp=json.dumps([VERSION,*signature(st)])
+            old=db.execute("SELECT stamp,status FROM records WHERE mode=? AND path=?",(mode,raw)).fetchone()
+            marker=ignored_marker(path,kind,st.st_size,patterns)
+            reuse=old and old[0]==stamp and action!="fresh" and old[1] not in ("CHANGED","MISSING","STAT_ERROR") and (action!="retry" or old[1] in GOOD)
+            if reuse and ((old[1]=="IGNORED_MARKER")!=marker or (old[1] in GPU_OK and not gpus)):
+                reuse=False
+            if reuse:
+                commit_result(raw,st,old[1],"",True)
+                return None
+            if st.st_size>=500*1024**2:
+                log(f"Checking {display_path(raw)} ({st.st_size/1e9:.2f} GB)")
+            return (raw,path,st,kind)
+
+        def launch(slot,job):
+            raw,path,st,kind=job
+            args=[path,kind,mode,ffprobe,ffmpeg,threads,timeout,slot if slot in ("intel","nvidia") else None,devices,list(patterns)]
+            proc=subprocess.Popen([sys.executable,os.path.abspath(__file__),"--media-worker"],
+                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=None,preexec_fn=child_guard if LIBC else None)
+            token=str(time.time_ns())
+            pending[slot]=(proc,raw,st,time.time(),token)
+            proc.stdin.write(json.dumps({"args":args,"signature":signature(st),"telemetry":[store.directory,mode,run,slot,token]}).encode())
+            proc.stdin.close();proc.stdin=None
+            publish();db.commit()
+
+        def check_inline(job):
+            raw,path,st,kind=job
+            token=str(time.time_ns())
+            started=time.time()
+            telemetry.update(current=display_path(raw),current_size=st.st_size,current_started=started,
+                             cpu_active={"path":display_path(raw),"size":st.st_size,"started":started,"token":token})
+            db.commit()
+            reporter=WorkerProgress(store.directory,mode,run,"cpu",token)
+            status,detail=inspect(path,st,kind,mode,ffprobe,ffmpeg,threads,timeout,None,None,patterns,reporter)
             commit_result(raw,st,status,detail)
 
-        def check_files(remaining_only=False):
-            for (raw,) in inventory_batches(db,mode,run,remaining_only):
-                for gpu in list(pending):
-                    if pending[gpu][0].poll() is not None:
-                        collect(gpu)
-                path=os.fsdecode(raw)
-                st=None
+        def harvest():
+            for slot in list(pending):
+                if pending[slot][0].poll() is not None:
+                    collect(slot)
+
+        def await_worker():
+            while pending and not any(job[0].poll() is not None for job in pending.values()):
+                time.sleep(.1)
+            harvest()
+
+        def priority_checks(remaining_only):
+            # Three bounded SQLite keyset iterators, no extra filesystem walk,
+            # persistent queue or million-path in-memory list. The lane filters
+            # are mutually exclusive so no file can be assigned twice.
+            def file_lane(raw):
                 kind=classify(raw)
-                try:
-                    if not any(inside(path,root) and os.path.realpath(path)==os.path.join(real,os.path.relpath(path,root)) for root,real in resolved_roots):
-                        status,detail="CHANGED","Path no longer resolves within its scan root without symlinks"
-                    else:
-                        st=os.lstat(path)
-                    if st is not None and not stat.S_ISREG(st.st_mode):
-                        status,detail="CHANGED","Not a regular file at check time"
-                        st=None
-                except FileNotFoundError:
-                    status,detail="MISSING","Indexed or inventoried path now missing"
-                except OSError as exc:
-                    status,detail="STAT_ERROR",clean(exc)
-                if st is None:
-                    commit_result(raw,None,status,detail)
-                    continue
-                stamp=json.dumps([VERSION,*signature(st)])
-                old=db.execute("SELECT stamp,status FROM records WHERE mode=? AND path=?",(mode,raw)).fetchone()
-                marker=ignored_marker(path,kind,st.st_size,patterns)
-                reuse=old and old[0]==stamp and action!="fresh" and old[1] not in ("CHANGED","MISSING","STAT_ERROR") and (action!="retry" or old[1] in GOOD)
-                if reuse and ((old[1]=="IGNORED_MARKER")!=marker or (old[1] in GPU_OK and not gpus)):
-                    reuse=False
-                if reuse:
-                    commit_result(raw,st,old[1],"",True)
-                    continue
-                if st.st_size>=500*1024**2:
-                    log(f"Checking {display_path(raw)} ({st.st_size/1e9:.2f} GB)")
-                if mode=="full" and kind=="video" and st.st_size and gpus:
-                    # One independent worker per selected GPU. SQLite is only
-                    # accessed by the parent; child processes never share DB state.
-                    if len(pending)==len(gpus):
-                        while not any(job[0].poll() is not None for job in pending.values()):
-                            time.sleep(.1)
-                        collect(next(g for g,job in pending.items() if job[0].poll() is not None))
-                    gpu=next(g for g in gpus if g not in pending)
-                    args=[path,kind,mode,ffprobe,ffmpeg,threads,timeout,gpu,devices,list(patterns)]
-                    proc=subprocess.Popen([sys.executable,os.path.abspath(__file__),"--media-worker"],
-                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=None,preexec_fn=child_guard if LIBC else None)
-                    token=str(time.time_ns())
-                    pending[gpu]=(proc,raw,st,time.time(),token)
-                    proc.stdin.write(json.dumps({"args":args,"signature":signature(st),"telemetry":[store.directory,mode,run,gpu,token]}).encode())
-                    proc.stdin.close();proc.stdin=None
-                    publish();db.commit()
+                return kind if kind in ("video","archive") else "other"
+            db.create_function("integrity_lane",1,file_lane,deterministic=True)
+            lanes={lane:iter(inventory_batches(db,mode,run,remaining_only,lane=lane))
+                   for lane in ("archive","video","other")}
+            exhausted=set()
+            def next_job(lane):
+                if lane in exhausted: return None
+                # Limit runs of cached/missing paths before polling other slots.
+                for _ in range(64):
+                    row=next(lanes[lane],None)
+                    if row is None:
+                        exhausted.add(lane)
+                        return None
+                    job=prepare(row[0])
+                    if job is not None: return job
+                return None
+
+            while pending or len(exhausted)<len(lanes):
+                harvest()
+                if "archive" not in pending and "archive" not in exhausted:
+                    job=next_job("archive")
+                    if job: launch("archive",job)
+                for slot in video_slots:
+                    if slot not in pending:
+                        job=next_job("video")
+                        if job: launch(slot,job)
+                # The flexible worker cannot steal a video until all archive
+                # assignments in this inventory phase have been committed.
+                if "archive" in exhausted and "archive" not in pending:
+                    job=next_job("video")
+                    if job: launch("archive",job)
+                if "cpu" not in pending and "other" not in exhausted:
+                    job=next_job("other")
+                    if job:
+                        # Avoid a Python process per tiny image; large/audio
+                        # files run independently so the scheduler stays free.
+                        if job[2].st_size>=32*1024**2 or job[3]=="audio":
+                            launch("cpu",job)
+                        else:
+                            check_inline(job)
+                # If only busy lanes remain, sleep rather than spin; cached
+                # batches can keep advancing without waiting on other workers.
+                if pending and all(lane in exhausted or
+                    (lane=="archive" and "archive" in pending) or
+                    (lane=="video" and all(slot in pending for slot in video_slots) and ("archive" not in exhausted or "archive" in pending)) or
+                    (lane=="other" and "cpu" in pending) for lane in lanes):
+                    await_worker()
+
+        def check_files(remaining_only=False):
+            if archive_worker:
+                priority_checks(remaining_only)
+                return
+            for (raw,) in inventory_batches(db,mode,run,remaining_only):
+                harvest()
+                job=prepare(raw)
+                if not job: continue
+                if mode=="full" and job[3]=="video" and job[2].st_size and video_slots:
+                    if all(slot in pending for slot in video_slots): await_worker()
+                    slot=next(slot for slot in video_slots if slot not in pending)
+                    launch(slot,job)
                 else:
-                    token=str(time.time_ns())
-                    started=time.time()
-                    telemetry.update(current=display_path(raw),current_size=st.st_size,current_started=started,
-                                     cpu_active={"path":display_path(raw),"size":st.st_size,"started":started,"token":token})
-                    db.commit()
-                    reporter=WorkerProgress(store.directory,mode,run,"cpu",token)
-                    status,detail=inspect(path,st,kind,mode,ffprobe,ffmpeg,threads,timeout,None,None,patterns,reporter)
-                    commit_result(raw,st,status,detail)
-            while pending:
-                while not any(job[0].poll() is not None for job in pending.values()):
-                    time.sleep(.1)
-                collect(next(g for g,job in pending.items() if job[0].poll() is not None))
+                    check_inline(job)
+            while pending: await_worker()
         check_files()
         if parallel:
             progress_floor=0.90 if total else 0.05
@@ -1608,11 +1699,12 @@ def main(payload):
             ffprobe=binary(general.get("ffprobePath"),"ffprobe")
             ffmpeg=binary(general.get("ffmpegPath"),"ffmpeg")
         gpu_mode=args.get("gpu_mode","cpu")
-        if gpu_mode not in ("cpu","intel","nvidia","both"):
+        if not isinstance(gpu_mode,str) or gpu_mode not in VIDEO_MODES:
             raise ValueError("Invalid decoder selection")
         devices={"intel":str(settings.get("intelDevice") or "/dev/dri/renderD128"),
                  "nvidia":str(settings.get("nvidiaDevice") or "0")}
-        requested=() if not ffmpeg or gpu_mode=="cpu" else ("intel","nvidia") if gpu_mode=="both" else (gpu_mode,)
+        selected=VIDEO_MODES[gpu_mode] if ffmpeg else ()
+        requested=tuple(slot for slot in selected if slot!="cpu")
         gpus=[]
         for gpu in requested:
             ok,detail=gpu_available(ffmpeg,gpu,devices[gpu])
@@ -1620,10 +1712,13 @@ def main(payload):
                 gpus.append(gpu);log("Hardware decoder available: "+gpu)
             else:
                 log("Selected GPU unavailable, using remaining selected devices or software: "+gpu+" — "+detail,"w")
+        archive_worker=args.get("archive_worker",False)
+        if not isinstance(archive_worker,bool):
+            raise ValueError("Archive worker selection must be boolean")
         index_mode=args.get("index_mode","full")
         if index_mode not in INDEX_MODES:
             raise ValueError("Invalid Stash cross-check mode")
-        result=scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=not bool(settings.get("sequentialIndex",False)),gpus=tuple(gpus),devices=devices,patterns=patterns,requested=requested,index_mode=index_mode)
+        result=scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=not bool(settings.get("sequentialIndex",False)),gpus=tuple(gpus),devices=devices,patterns=patterns,requested=requested,index_mode=index_mode,cpu_video="cpu" in selected,archive_worker=archive_worker)
         if index_mode=="full" and action not in RESUME_ACTIONS and action!="quick" and settings.get("tagAfterScan") and result and result["complete"] and result["index_complete"]:
             result.update(apply_tags(store,api,bool(settings.get("tagPassed",False))))
         progress(1)
