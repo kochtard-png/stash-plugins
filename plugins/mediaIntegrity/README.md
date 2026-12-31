@@ -1,4 +1,4 @@
-# Media Integrity Checker v0.1.4
+# Media Integrity Checker v0.1.5
 
 A read-only filesystem integrity checker for Stash (designed for Stash v0.32.0 and Linux/Docker). It works with Python 3 and local FFmpeg/FFprobe, without pip packages, a Docker socket, or a separate service.
 
@@ -28,6 +28,36 @@ In Settings → Plugins, configure **Scan roots** if the entire mounted director
 For a new installation, use Full integrity check. The database cross-check queries only indexed scenes and images matching the configured directory roots (v0.1.1 onward). The log separately reports matching indexed object counts and the physical file inventory. A large library may take days. One file is processed at a time, with two CPU decoding threads by default; GPU acceleration is not used. Cache identity uses file device, inode, length, mtime, ctime and validation rules version. This is not a hash baseline: use Fresh full integrity check for periodic disk revalidation even if timestamps are unchanged.
 
 Stop the task from Stash to interrupt it. Each finished file is committed to SQLite. Stash may kill the plugin abruptly, so a report may not be refreshed until Export latest reports or a resumed scan. The current in-progress file is not cached as completed. Do not run multiple copies at once; a lock protects the checkpoint.
+
+## Fast resume and independent discovery refresh
+
+From v0.1.5, each scan mode keeps separate filesystem and Stash index snapshots.
+Six new tasks (three for full, three for quick) let you choose:
+
+- Fast resume (reuse both snapshots): skip both discovery stages.
+- Reuse inventory, refresh Stash index: skip filesystem enumeration; refresh
+  links and indexed paths, which may include newly indexed files.
+- Refresh inventory, reuse Stash index: discover new physical files, using the
+  existing Stash associations and previously indexed missing paths.
+
+A reused phase must have completed successfully and belong to the exact same
+normalised roots and scan mode. A missing or incomplete snapshot produces an
+explicit error before replacing the current results. Use the normal scan to
+rebuild both. The most recent v0.1.4 merged inventory can be imported for
+fast resume if both discovery phases completed, the roots and mode match,
+and the inventory size matches the saved progress checkpoint. A normal
+v0.1.5 scan is required before independently refreshing either legacy phase.
+
+Fast resume still stats every known path, reuses unchanged results, validates
+changed or unfinished files, and reports missing paths. It does not discover
+new unindexed files or confirm current Stash associations when those phases
+are skipped. Snapshot times and coverage warnings appear in progress, results
+and summary reports. Scan completion means completion of the selected snapshot,
+not necessarily coverage of all current library files. Automatic review tagging
+is not run by any of the new resume tasks; explicit tagging still uses fresh
+Stash metadata. All prior results and review acknowledgements are preserved
+subject to the existing check-identity rules. Use the normal scan periodically
+to discover new files and refresh the index.
 
 ## Review results in Stash
 

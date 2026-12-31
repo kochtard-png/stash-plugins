@@ -62,6 +62,11 @@
       h(React.Fragment,null,
         h("div",{className:"mi-progress-phase"},h("strong",null,phase||"Unknown phase"),
           percentage!==null?h("strong",null,percentage.toFixed(1)+"%"):null),
+        state.inventory_reused||state.index_reused?h("div",{className:"mi-current"},
+          h("strong",null,"Saved snapshot in use"),
+          state.inventory_reused?h("div",null,"Filesystem inventory: "+(state.inventory_at?new Date(state.inventory_at).toLocaleString():"saved")):null,
+          state.index_reused?h("div",null,"Stash index: "+(state.index_at?new Date(state.index_at).toLocaleString():"saved")):null,
+          h("small",null,"New files or changed Stash associations may be absent. Run a normal scan to refresh both.")):null,
         !legacy?h("progress",{className:"mi-scan-bar",max:100,...(percentage!==null?{value:percentage}:state.active?{}:{value:0}),"aria-label":"Files processed"}):null,
         h("div",{className:"mi-progress-stats"},
           tile(known?"Total files":"Discovered",legacy?"—":num(state.total??state.discovered)),
@@ -171,7 +176,9 @@
         h("span",null,"Index cross-check: "+(indexedUnknown?"Not complete":"Complete")),
         h("span",null,"Walk errors: "+num(scan.walk_errors)),
         h("span",null,"Skipped: "+num(scan.skipped)),
-        h("div",{className:"mi-root"},h("strong",null,"Roots: "),scan.roots.join("; ")));
+        h("div",{className:"mi-root"},h("strong",null,"Roots: "),scan.roots.join("; ")),
+        scan.inventory_reused||scan.index_reused?h("div",{className:"mi-root"},h("strong",null,"Snapshot coverage: "),[
+          scan.inventory_reused?"cached filesystem inventory":null,scan.index_reused?"cached Stash index":null].filter(Boolean).join("; "),". New files or changed links may be absent."):null);
       const breakdown=h("div",{className:"mi-breakdown"},Object.entries(scan.counts).map(([key,count])=>
         h("button",{type:"button",className:"mi-count "+(filter===key?"selected":""),key,
           onClick:()=>{setFilter(key);setGroup("");setPage(1);}},statusBadge(key),h("strong",null,num(count)))));

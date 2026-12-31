@@ -1,6 +1,6 @@
 name: Media Integrity Checker
 description: Read and decode media files to find corruption with resumable history and optional Stash review tags.
-version: 0.1.4
+version: 0.1.5
 url: https://github.com/kochtard-png/stash-plugins
 settings:
   roots:
@@ -42,6 +42,30 @@ tasks:
     description: Read every byte without decoding. Independent history from the full check.
     defaultArgs:
       action: quick
+  - name: Full check — fast resume (reuse both snapshots)
+    description: Skip filesystem enumeration and Stash index cross-check. Recheck changed or unfinished known files.
+    defaultArgs:
+      action: resume_full
+  - name: Quick check — fast resume (reuse both snapshots)
+    description: Skip both discovery stages and resume readability checks on the saved inventory.
+    defaultArgs:
+      action: resume_quick
+  - name: Full check — reuse inventory, refresh Stash index
+    description: Skip the filesystem walk; refresh Stash links and indexed paths before resuming.
+    defaultArgs:
+      action: resume_full_index
+  - name: Quick check — reuse inventory, refresh Stash index
+    description: Skip the filesystem walk; refresh Stash links and indexed paths before resuming readability checks.
+    defaultArgs:
+      action: resume_quick_index
+  - name: Full check — refresh inventory, reuse Stash index
+    description: Find new filesystem files but use the saved Stash index cross-check.
+    defaultArgs:
+      action: resume_full_files
+  - name: Quick check — refresh inventory, reuse Stash index
+    description: Find new filesystem files but use the saved Stash index cross-check.
+    defaultArgs:
+      action: resume_quick_files
   - name: Retry flagged files
     description: Retry previously flagged full-check files and check new or modified files.
     defaultArgs:

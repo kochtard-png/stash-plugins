@@ -168,6 +168,90 @@ class ReviewResults(unittest.TestCase):
         self.assertEqual(snapshot()["scans"]["quick"]["phase"],"legacy")
         self.assertIsNone(snapshot()["scans"]["quick"]["active"])
 
+    def test_resume_phases_and_legacy_migration(self):
+        from unittest.mock import patch
+        store=plugin.Store(str(self.directory))
+        self.addCleanup(store.close)
+        root=self.config/"media"
+        root.mkdir()
+        original=root/"original.txt"
+        original.write_bytes(b"abc")
+        missing=root/"old-index.mp4"
+        class API:
+            calls=0
+            paths=[missing]
+            def objects(self,kind,roots):
+                self.calls+=1
+                return [{"id":"1","files":[{"path":str(path)} for path in self.paths]}] if kind=="scene" else []
+        api=API()
+        def run(action):
+            return plugin.scan(store,[str(root)],api,action,None,None,2,0)
+        self.assertEqual(run("quick")["files"],2)
+        self.assertEqual(api.calls,2)
+        original.write_bytes(b"changed")
+        (root/"new.txt").write_bytes(b"new")
+        with patch.object(plugin.os,"walk",side_effect=AssertionError("must not enumerate")):
+            fast=run("resume_quick")
+        self.assertEqual(fast["files"],2)
+        self.assertEqual(api.calls,2)
+        state=plugin.scan_progress_results(self.directory)["scans"]["quick"]
+        self.assertTrue(state["inventory_reused"])
+        self.assertTrue(state["index_reused"])
+        self.assertEqual(state["checked"],2) # changed and missing
+        self.assertEqual(state["checked_bytes"],7)
+        self.assertEqual(self.review(mode="quick",filter="all")["scan"]["index_reused"],True)
+        # Refresh index only: newly indexed path included; old indexed-only path removed.
+        indexed=root/"new.txt"
+        api.paths=[indexed]
+        with patch.object(plugin.os,"walk",side_effect=AssertionError("must not enumerate")):
+            refreshed=run("resume_quick_index")
+        self.assertEqual(refreshed["files"],2)
+        self.assertEqual(api.calls,4)
+        self.assertEqual(refreshed["flagged"],0)
+        state=plugin.scan_progress_results(self.directory)["scans"]["quick"]
+        self.assertTrue(state["inventory_reused"])
+        self.assertFalse(state["index_reused"])
+        (root/"newer.txt").write_bytes(b"more")
+        api.paths=[]
+        # Refresh filesystem only, retaining the old link snapshot.
+        refreshed=run("resume_quick_files")
+        self.assertEqual(refreshed["files"],3)
+        self.assertEqual(api.calls,4)
+        links=self.review(mode="quick",filter="all",search="new.txt")["rows"][0]["links"]
+        self.assertEqual(links,[{"kind":"scene","id":"1"}])
+        oldrun=store.run_id("quick")
+        other=root/"sub"
+        other.mkdir()
+        with self.assertRaisesRegex(ValueError,"exact roots"):
+            plugin.scan(store,[str(other)],api,"resume_quick",None,None,2,0)
+        self.assertEqual(store.run_id("quick"),oldrun)
+        # Simulate v0.1.4: only the last completed merged inventory exists.
+        run("quick")
+        store.db.execute("DELETE FROM inventory_cache")
+        store.db.execute("DELETE FROM inventory_parts")
+        store.db.commit()
+        with patch.object(plugin.os,"walk",side_effect=AssertionError("must not enumerate")):
+            run("resume_quick")
+        self.assertEqual(store.db.execute("SELECT legacy FROM inventory_cache WHERE mode='quick'").fetchone()[0],1)
+        with self.assertRaisesRegex(ValueError,"older inventory"):
+            run("resume_quick_index")
+        # A normal run creates independent phase snapshots again.
+        run("quick")
+        self.assertEqual(store.db.execute("SELECT legacy FROM inventory_cache WHERE mode='quick'").fetchone()[0],0)
+        store.db.execute("UPDATE inventory_cache SET index_at=NULL WHERE mode='quick'")
+        store.db.commit()
+        oldrun=store.run_id("quick")
+        with self.assertRaisesRegex(ValueError,"index cross-check did not complete"):
+            run("resume_quick")
+        self.assertEqual(store.run_id("quick"),oldrun)
+        run("resume_quick_index")
+        # Another mode no longer overwrites a reusable quick snapshot.
+        plugin.scan(store,[str(root)],api,"full",None,None,2,0)
+        calls=api.calls
+        with patch.object(plugin.os,"walk",side_effect=AssertionError("must not enumerate")):
+            self.assertEqual(run("resume_quick")["files"],3)
+        self.assertEqual(api.calls,calls)
+
     def test_invalid_input(self):
         for kwargs in ({"mode":"bad"},{"filter":"bad"},{"page":0},{"page":True},{"search":"a"*257},{"sort":"bad"},{"group":"xyz"}):
             with self.subTest(kwargs=kwargs),self.assertRaises(ValueError):
