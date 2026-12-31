@@ -770,6 +770,13 @@ def paths_of(obj,kind):
 
 FILE_KINDS=("video","archive","image","audio","other")
 
+def adaptive_kind(file_types,available):
+    """Lowest completed fraction among assignable non-archive types."""
+    # Stable ties favour video, then images, audio, and other files.
+    candidates=[kind for kind in FILE_KINDS if kind!="archive" and kind in available]
+    return min(candidates,key=lambda kind: file_types[kind]["processed"]/max(1,file_types[kind]["found"]),default=None)
+
+
 def empty_file_types():
     return {kind:dict(found=0,processed=0,checked=0,reused=0) for kind in FILE_KINDS}
 
@@ -1421,12 +1428,14 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                         status,detail="CHANGED","File disappeared during validation"
                 store.put(mode,raw,st,status,detail,run,commit=False);checked+=1;checked_bytes+=st.st_size if st else 0
                 record_work(slot,st,started,job)
+                if slot=="archive" and classify(raw)!="archive":
+                    counts["adaptive_"+classify(raw)]+=1
                 if status in GPU_OK:
                     counts["nvidia" if status=="DECODE_OK_CUDA" else "intel"]+=1
                 elif "Software fallback from " in detail:
                     counts["fallback"]+=1
                 elif status=="DECODE_OK":
-                    counts["cpu_video" if slot=="cpu_video" else "archive_video" if slot=="archive" else "software"]+=1
+                    counts["cpu_video" if slot=="cpu_video" else "archive_video" if slot=="archive" and classify(raw)=="video" else "software"]+=1
                 elif status=="ARCHIVE_CRC_OK" and slot=="archive":
                     counts["archive_crc"]+=1
             type_state=telemetry.state["file_types"][classify(raw)]
@@ -1526,57 +1535,76 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
             harvest()
 
         def priority_checks(remaining_only):
-            # Three bounded SQLite keyset iterators, no extra filesystem walk,
-            # persistent queue or million-path in-memory list. The lane filters
-            # are mutually exclusive so no file can be assigned twice.
-            def file_lane(raw):
-                kind=classify(raw)
-                return kind if kind in ("video","archive") else "other"
-            db.create_function("integrity_lane",1,file_lane,deterministic=True)
-            lanes={lane:iter(inventory_batches(db,mode,run,remaining_only,lane=lane))
-                   for lane in ("archive","video","other")}
+            # Exclusive typed lanes share bounded keyset iterators. Both CPU
+            # workers consume from the same cursors, including on reconciliation.
+            db.create_function("integrity_lane",1,classify,deterministic=True)
+            lanes={kind:iter(inventory_batches(db,mode,run,remaining_only,lane=kind))
+                   for kind in FILE_KINDS}
             exhausted=set()
-            def next_job(lane):
-                if lane in exhausted: return None
-                # Limit runs of cached/missing paths before polling other slots.
+            heads={}
+            media_kinds=("image","audio","other")
+
+            def peek(kind):
+                if kind not in exhausted and kind not in heads:
+                    row=next(lanes[kind],None)
+                    if row is None: exhausted.add(kind)
+                    else: heads[kind]=row[0]
+                return heads.get(kind)
+
+            def take(kind):
+                raw=peek(kind)
+                if raw is None: return None
+                del heads[kind]
+                return prepare(raw)
+
+            def next_job(kind,limit=64):
+                for _ in range(limit):
+                    if peek(kind) is None: return None
+                    job=take(kind)
+                    if job is not None: return job
+                return None
+
+            def next_media():
+                # Preserve the CPU media worker's original path order.
                 for _ in range(64):
-                    row=next(lanes[lane],None)
-                    if row is None:
-                        exhausted.add(lane)
-                        return None
-                    job=prepare(row[0])
+                    candidates=[(raw,kind) for kind in media_kinds if (raw:=peek(kind)) is not None]
+                    if not candidates: return None
+                    job=take(min(candidates)[1])
                     if job is not None: return job
                 return None
 
             while pending or len(exhausted)<len(lanes):
                 harvest()
+                before=checked+reused
+                launched=False
                 if "archive" not in pending and "archive" not in exhausted:
                     job=next_job("archive")
-                    if job: launch("archive",job)
+                    if job: launch("archive",job);launched=True
                 for slot in video_slots:
                     if slot not in pending:
                         job=next_job("video")
-                        if job: launch(slot,job)
-                # The flexible worker cannot steal a video until all archive
-                # assignments in this inventory phase have been committed.
-                if "archive" in exhausted and "archive" not in pending:
-                    job=next_job("video")
-                    if job: launch("archive",job)
-                if "cpu" not in pending and "other" not in exhausted:
-                    job=next_job("other")
+                        if job: launch(slot,job);launched=True
+                if "cpu" not in pending:
+                    job=next_media()
                     if job:
-                        # Avoid a Python process per tiny image; large/audio
-                        # files run independently so the scheduler stays free.
+                        # Avoid a Python process per tiny image on this worker.
                         if job[2].st_size>=32*1024**2 or job[3]=="audio":
-                            launch("cpu",job)
+                            launch("cpu",job);launched=True
                         else:
                             check_inline(job)
-                # If only busy lanes remain, sleep rather than spin; cached
-                # batches can keep advancing without waiting on other workers.
-                if pending and all(lane in exhausted or
-                    (lane=="archive" and "archive" in pending) or
-                    (lane=="video" and all(slot in pending for slot in video_slots) and ("archive" not in exhausted or "archive" in pending)) or
-                    (lane=="other" and "cpu" in pending) for lane in lanes):
+                # All archive assignments must be committed before assisting.
+                # Re-evaluate after each reused/missing/fresh result, never
+                # preempt an active file, and ignore exhausted/in-flight lanes.
+                if "archive" in exhausted and "archive" not in pending:
+                    for _ in range(64):
+                        kind=adaptive_kind(telemetry.state["file_types"],
+                                           [k for k in FILE_KINDS if k!="archive" and peek(k) is not None])
+                        if kind is None: break
+                        job=take(kind)
+                        if job:
+                            launch("archive",job);launched=True
+                            break
+                if pending and not launched and checked+reused==before:
                     await_worker()
 
         def check_files(remaining_only=False):

@@ -156,12 +156,14 @@ original four task argument values remain compatible, with additional
 gpu_mode values cpu_intel, cpu_nvidia and all. Reusing saved results may
 skip compatible files; a fresh full check exercises each selected worker.
 
-The optional ZIP-priority CPU worker is off by default. It uses bounded
-archive/video/other lanes from the existing inventory, prioritises ZIP/CBZ
-validation and then takes videos in software when all archive work in the
-current inventory phase is exhausted. The same priority applies to newly
+The optional ZIP-priority adaptive worker is off by default. It uses bounded
+file-type lanes from the existing inventory, prioritises ZIP/CBZ validation
+and then assists the available type with the lowest processed/found ratio
+(including reused results). Ties favour video, then images, audio and other
+files. It re-evaluates after every completed or reused file without preempting
+active work. Dedicated video and CPU media workers retain their own roles. The same priority applies to newly
 discovered indexed-only paths in reconciliation. The flexible worker has
-its own progress panel, archive-pass and video-assist counters. With this
+its own progress panel, current assignment, archive-pass and per-type assist counters. With this
 option enabled, the main media pass can launch longer non-video jobs
 independently; small files remain inline to avoid a process per image.
 CPU-only plus ZIP-priority starts a dedicated CPU video worker. The option

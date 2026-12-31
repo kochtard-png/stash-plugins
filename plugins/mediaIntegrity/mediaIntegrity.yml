@@ -1,6 +1,6 @@
 name: Media Integrity Checker
 description: Configure and start checks from the Integrity page. Native Stash scan tasks use CPU-only defaults.
-version: 0.1.21
+version: 0.1.22
 url: https://github.com/kochtard-png/stash-plugins
 settings:
   roots:
@@ -13,7 +13,7 @@ settings:
     type: STRING
   threads:
     displayName: Decoder threads
-    description: Software decoder threads per file (default 2). Up to two GPU video workers, one optional CPU video worker, an optional ZIP-priority CPU worker and the CPU media pass.
+    description: Software decoder threads per file (default 2). Up to two GPU video workers, one optional CPU video worker, an optional ZIP-priority adaptive worker and the CPU media pass.
     type: NUMBER
   intelDevice:
     displayName: Intel VAAPI device

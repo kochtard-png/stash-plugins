@@ -170,6 +170,60 @@ print(json.dumps(result),flush=True)
             self.assertEqual(resumed["checked"],0)
             self.assertEqual(resumed["reused"],8)
 
+    def test_adaptive_priority_uses_percentages_and_available_work(self):
+        types=p.empty_file_types()
+        for kind,found,processed in (("video",100,10),("image",1000,50),("audio",10,2),("other",50,50),("archive",5,0)):
+            types[kind].update(found=found,processed=processed)
+        self.assertEqual(p.adaptive_kind(types,p.FILE_KINDS),"image")
+        self.assertEqual(p.adaptive_kind(types,("video","audio","archive")),"video")
+        types["image"]["processed"]=100
+        self.assertEqual(p.adaptive_kind(types,p.FILE_KINDS),"video")
+        self.assertIsNone(p.adaptive_kind(types,("archive",)))
+
+    def test_adaptive_worker_assists_audio_when_video_is_assigned(self):
+        self.add("video.mp4")
+        for i in range(3): self.add(f"audio{i}.mp3")
+        with zipfile.ZipFile(self.root/"gallery.zip","w") as z:
+            z.writestr("entry.txt","hello")
+        wrapper=self.base/"adaptive-worker.py"
+        wrapper.write_text(f"""
+import importlib.util,json,sys,time
+from pathlib import Path
+spec=importlib.util.spec_from_file_location("plugin",{str(Path(p.__file__).resolve())!r})
+p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
+payload=json.load(sys.stdin)
+slot=payload["telemetry"][3]
+kind=payload["args"][1]
+root=Path({str(self.base)!r})
+name=Path(payload["args"][0]).name
+marker=root/("seen-"+name)
+assert not marker.exists(), "duplicate assignment"
+marker.touch()
+if slot=="archive" and kind=="archive":
+    result=p.media_worker(payload)
+    assert result[0]=="ARCHIVE_CRC_OK"
+    (root/"archive-passed").touch()
+elif slot=="archive":
+    assert kind=="audio" and (root/"archive-passed").exists()
+    (root/"audio-assist").touch()
+    result=p.media_worker(payload)
+else:
+    end=time.monotonic()+8
+    while not (root/"audio-assist").exists() and time.monotonic()<end: time.sleep(.02)
+    assert (root/"audio-assist").exists(), "adaptive worker did not assist audio"
+    result=p.media_worker(payload)
+print(json.dumps(result),flush=True)
+""")
+        with patch.object(p,"__file__",str(wrapper)):
+            self.scan(cpu_video=True,archive_worker=True)
+        state=p.scan_progress_results(self.store.directory)["scans"]["full"]
+        self.assertEqual(state["checked"],5)
+        self.assertEqual(state["file_types"]["audio"]["processed"],3)
+        self.assertEqual(state["decoder_counts"]["archive_crc"],1)
+        self.assertGreaterEqual(state["decoder_counts"]["adaptive_audio"],1)
+        self.assertTrue((self.base/"audio-assist").exists())
+        self.assertEqual(len(list(self.base.glob("seen-*"))),5)
+
     def test_nvdec_native_formats_and_unknown_fallback(self):
         path=self.add("tenbit.mp4")
         self.probe.write_text(self.probe.read_text().replace("yuv420p","yuv420p10le"))

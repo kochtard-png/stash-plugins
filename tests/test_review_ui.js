@@ -115,7 +115,7 @@ quickButton.props.onClick();
 assert.equal(request.variables.args.gpu_mode,"cpu");
 const archiveView=tree([...base,"path","",false,"",null,"","fresh","all",false,"","","archive",50,"",[],null,"",true]);
 assert.match(flatten(archiveView),/Extra CPU worker: checks archives first/);
-assert.ok(nodes(archiveView,"input").find(n=>n.props["aria-label"]==="ZIP-priority CPU worker").props.checked);
+assert.ok(nodes(archiveView,"input").find(n=>n.props["aria-label"]==="ZIP-priority adaptive worker").props.checked);
 nodes(archiveView,"button").find(b=>flatten(b)==="Queue check").props.onClick();
 assert.equal(request.variables.args.archive_worker,true);
 assert.equal(request.variables.args.gpu_mode,"all");
