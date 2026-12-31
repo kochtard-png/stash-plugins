@@ -129,7 +129,7 @@
     resume_quick:"Quick — resume saved inventory and index",
     resume_full_index:"Full — reuse inventory, refresh index",resume_quick_index:"Quick — reuse inventory, refresh index",
     resume_full_files:"Full — refresh inventory, reuse index",resume_quick_files:"Quick — refresh inventory, reuse index",
-    reclassify_markers:"Reclassify existing empty markers"
+    reclassify_markers:"Reclassify markers and torrent placeholders"
   };
   const discoveryNames={refresh:"Refresh both (recommended)",saved:"Reuse both saved snapshots",index:"Reuse file inventory; refresh Stash index",files:"Refresh file inventory; reuse Stash index"};
   const decoderSelections={cpu:["cpu"],intel:["intel"],nvidia:["nvidia"],both:["intel","nvidia"],
@@ -149,6 +149,7 @@
   const labels = {
     DECODE_OK:"Decoded successfully — software", DECODE_OK_VAAPI:"Decoded successfully — Intel", DECODE_OK_CUDA:"Decoded successfully — NVIDIA", DECODE_OK_QSV:"Decoded successfully — Intel QSV", IGNORED_MARKER:"Ignored empty marker", ARCHIVE_CRC_OK:"Archive CRC passed",
     READ_OK_UNVERIFIED:"Readable, not decoded", ZERO_BYTES:"Empty file",
+    TORRENT_EMPTY:"Empty torrent placeholder", TORRENT_PARTIAL:"Incomplete torrent download",
     UNREADABLE:"Unreadable", PROBE_REVIEW:"Probe error — review",
     DECODE_REVIEW:"Decode error — review", UNSUPPORTED_MEDIA:"Unsupported media",
     DECODE_TIMEOUT:"Decode timeout", CHANGED:"Changed during check",
@@ -157,7 +158,7 @@
   const secondLabels={COMPLETE:"Tolerant decode completed",FAILED:"Second pass failed",INCONCLUSIVE:"Second pass inconclusive"};
   const secondLabel=(result,archive=false)=>result==="COMPLETE"&&archive?"Archive CRC verified":secondLabels[result]||result;
   const secondBadge=(result,archive=false)=>h("span",{className:"mi-status "+(result==="COMPLETE"?"mi-neutral":"mi-review")},secondLabel(result,archive));
-  const good = new Set(["DECODE_OK","DECODE_OK_VAAPI","DECODE_OK_CUDA","DECODE_OK_QSV","ARCHIVE_CRC_OK","READ_OK_UNVERIFIED","IGNORED_MARKER"]);
+  const good = new Set(["DECODE_OK","DECODE_OK_VAAPI","DECODE_OK_CUDA","DECODE_OK_QSV","ARCHIVE_CRC_OK","READ_OK_UNVERIFIED","IGNORED_MARKER","TORRENT_EMPTY","TORRENT_PARTIAL"]);
   const label = value => labels[value] || value;
   const num = value => fmt.format(value ?? 0);
   const bytes = value => value == null ? "—" : value < 1e3 ? value+" B"
@@ -561,7 +562,7 @@
     const filterTile=(title,count,value,kind="",disabled=false)=>h("button",{
       type:"button",className:"mi-tile mi-filter-tile "+kind+(filter===value?" selected":""),disabled,
       "aria-pressed":filter===value,title:disabled?"Index coverage not complete":filter===value?"Remove this scope filter":"Show "+title.toLowerCase(),
-      onClick:()=>{toggleScope(value);if(value==="all"||value==="IGNORED_MARKER")clearStatuses();}},h("small",null,title),h("strong",null,count));
+      onClick:()=>{toggleScope(value);if(value==="all"||value==="IGNORED_MARKER"||value==="torrent")clearStatuses();}},h("small",null,title),h("strong",null,count));
     const applySearch=e=>{e.preventDefault();setSearch(draft.trim());setPage(1);};
     const launch=h("section",{className:"mi-progress-panel mi-launch"},
       h("h3",null,"Start a check"),
@@ -570,7 +571,7 @@
         h("label",null,"Check type",h("select",{className:"form-control",value:checkType,onChange:e=>setScanAction(e.target.value==="maintenance"?"reclassify_markers":e.target.value)},
           h("option",{value:"full"},"Full — read and decode media"),
           h("option",{value:"quick"},"Quick — read files only"),
-          h("option",{value:"maintenance"},"Maintenance — reclassify markers"))),
+          h("option",{value:"maintenance"},"Maintenance — markers and torrent placeholders"))),
         !maintenance?h("label",null,"Previous results",h("select",{className:"form-control",value:reuse?"reuse":scanAction,disabled:!fullAction,onChange:e=>setScanAction(e.target.value==="reuse"?checkType:e.target.value)},
           h("option",{value:"reuse"},"Reuse unchanged results"),
           fullAction?h("option",{value:"fresh"},"Recheck every file (fresh)"):null,
@@ -591,7 +592,7 @@
         !maintenance?h("label",null,"Stash cross-check",h("select",{className:"form-control",value:indexMode,onChange:e=> {setIndexMode(e.target.value);if(e.target.value==="none"&&reuse&&!maintenance)setScanAction(discovery==="saved"||discovery==="index"?"resume_"+checkType+"_index":checkType);}},
           Object.entries(indexNames).map(([value,title])=>h("option",{key:value,value},title)))):null),
       h("div",{className:"mi-launch-help"},
-        maintenance?"Updates existing empty marker findings without reading media.":fullAction?"Full: reads every byte and decodes supported media to find errors.":"Quick: reads every byte to find unreadable files; does not validate video or image content.",
+        maintenance?"Reclassifies saved empty markers and qBittorrent placeholders without reading media.":fullAction?"Full: reads every byte and decodes supported media to find errors.":"Quick: reads every byte to find unreadable files; does not validate video or image content.",
         !maintenance?h("div",null,scanAction==="fresh"?"Fresh: ignore cached results and check every file again.":scanAction==="retry"?"Retry: recheck flagged, new and changed files; reuse unchanged passing results.":"Reuse: check new, changed or unfinished files; keep compatible saved results."):null,
         fullAction?h("div",null,decoderHelp[gpuMode]+" Images and audio use software."+(decoderSlots.length>1&&decoderSlots.includes("cpu")?" Hardware failures can add CPU fallback work on top of the dedicated CPU video worker.":"")):null,
         !maintenance?h("div",null,indexMode==="archive"?"Archive-aware: one record per physical Stash file; excludes ZIP members and object-level tags/links.":indexMode==="none"?"Filesystem only: no Stash associations or indexed-only missing paths will be checked.":indexMode==="scenes"?"Scenes only: cross-check Stash scenes, not images.":"Full index: cross-check scene and image associations, including archived members."):null),
@@ -619,7 +620,7 @@
         ].map(([value,title])=>h("option",{key:value,value},title)):null,h("option",{value:"flagged"},"All flagged"),h("option",{value:"reviewed"},"Reviewed"),
         h("option",{value:"dvd"},"DVD structure review"),h("option",{value:"timestamp"},"Timestamp diagnostics"),h("option",{value:"all"},"All checked files"),
         h("option",{value:"unindexed"},"Unindexed videos / images"),
-        h("option",{value:"IGNORED_MARKER"},"Ignored markers"))),
+        h("option",{value:"IGNORED_MARKER"},"Ignored markers"),h("option",{value:"torrent"},"Torrent placeholders / downloads"))),
       h("label",null,"Sort by",h("select",{className:"form-control",value:sort,onChange:e=>{setSort(e.target.value);setPage(1);}},
         [["path","Path (A–Z)"],["path_desc","Path (Z–A)"],["severity","Severity"],["size","Largest first"],["checked","Recently checked"]].map(([value,title])=>h("option",{key:value,value},title)))),
       h("form",{className:"mi-search",onSubmit:applySearch},
@@ -639,6 +640,7 @@
         filterTile("Files recorded",num(scan.files),"all"),tile("Bytes recorded",bytes(scan.size_bytes)),
         filterTile("Needs review",num(scan.pending_review??scan.flagged),"review",(scan.pending_review??scan.flagged)?"mi-warn-tile":""),
         filterTile("Reviewed",num(scan.reviewed),"reviewed"),filterTile("All flagged",num(scan.flagged),"flagged"),filterTile("Ignored markers",num(scan.counts?.IGNORED_MARKER),"IGNORED_MARKER"),
+        filterTile("Torrent placeholders / downloads",num((scan.counts?.TORRENT_EMPTY??0)+(scan.counts?.TORRENT_PARTIAL??0)),"torrent"),
         filterTile(resultScope==="archive"?"Media without Stash file record":"Unindexed media",scan.unindexed_media==null?"Unknown":num(scan.unindexed_media),"unindexed","",indexedUnknown),
         tile("Newly checked",num(scan.checked)),tile("Reused",num(scan.reused)));
       const heading=h("div",{className:"mi-run"},

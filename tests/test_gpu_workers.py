@@ -264,6 +264,56 @@ print(json.dumps(result),flush=True)
             p.decode_command([sys.executable,"-c","import time;time.sleep(20)"],.1)
         self.assertLess(time.monotonic()-start,3)
 
+    def test_torrent_placeholders_and_maintenance(self):
+        self.add("empty.jpg.!qB",b"")
+        self.add("partial.mp4.!QB",b"incomplete")
+        self.add("unreadable.jpg.!qb",b"data")
+        self.add("missing.jpg.!qb",b"")
+        self.add("empty.jpg",b"")
+        self.add("unrelated.qb",b"")
+        self.add("not.!qb.tmp",b"")
+        for mode in ("quick","full"):
+            result=self.scan(mode,patterns=("*",))
+            self.assertEqual(result["results"]["TORRENT_EMPTY"],2)
+            self.assertEqual(result["results"]["TORRENT_PARTIAL"],2)
+            self.assertEqual(result["results"]["ZERO_BYTES"],1)
+            self.assertEqual(result["results"]["IGNORED_MARKER"],2)
+            db=self.store.db
+            # Simulate saved pre-upgrade findings, including real accessibility errors.
+            db.execute("UPDATE records SET status='ZERO_BYTES' WHERE mode=? AND path=?",(mode,os.fsencode(self.root/"empty.jpg.!qB")))
+            db.execute("UPDATE records SET status='READ_OK_UNVERIFIED' WHERE mode=? AND path=?",(mode,os.fsencode(self.root/"partial.mp4.!QB")))
+            db.execute("UPDATE records SET status='UNREADABLE' WHERE mode=? AND path=?",(mode,os.fsencode(self.root/"unreadable.jpg.!qb")))
+            db.execute("UPDATE records SET status='MISSING' WHERE mode=? AND path=?",(mode,os.fsencode(self.root/"missing.jpg.!qb")))
+            db.commit()
+        saved=self.store.db.execute("SELECT mode,path,stamp,size,checked,seen FROM records ORDER BY mode,path").fetchall()
+        with patch.object(p,"inspect",side_effect=AssertionError("No media inspection")),patch.object(p,"scan",side_effect=AssertionError("No enumeration")):
+            self.assertEqual(p.reclassify_markers(self.store,("*",))["reclassified"],4)
+            self.assertEqual(p.reclassify_markers(self.store,("*",))["reclassified"],0)
+        self.assertEqual(saved,self.store.db.execute("SELECT mode,path,stamp,size,checked,seen FROM records ORDER BY mode,path").fetchall())
+        for mode in ("quick","full"):
+            review=p.review_results(self.store.directory,{"mode":mode,"filter":"review"})
+            self.assertEqual({r["status"] for r in review["rows"]},{"ZERO_BYTES","UNREADABLE","MISSING"})
+            torrents=p.review_results(self.store.directory,{"mode":mode,"filter":"torrent"})
+            self.assertEqual(torrents["matching"],2)
+            self.assertEqual({r["status"] for r in torrents["rows"]},{"TORRENT_EMPTY","TORRENT_PARTIAL"})
+            self.assertTrue(all(not r["reviewable"] for r in torrents["rows"]))
+            self.assertEqual(p.review_results(self.store.directory,{"mode":mode,"filter":"torrent","statuses":["TORRENT_PARTIAL"]})["matching"],1)
+        self.assertEqual((self.root/"partial.mp4.!QB").read_bytes(),b"incomplete")
+
+    def test_torrent_resume_migrates_old_results(self):
+        for name,data,status in (("file.jpg.!qB",b"","ZERO_BYTES"),("file.mp4.!qb",b"partial","READ_OK_UNVERIFIED")):
+            path=self.add(name,data)
+        self.scan("quick")
+        db=self.store.db
+        db.execute("UPDATE records SET status=CASE WHEN size=0 THEN 'ZERO_BYTES' ELSE 'READ_OK_UNVERIFIED' END")
+        db.commit()
+        result=self.scan("quick")
+        self.assertEqual(result["results"],{"TORRENT_EMPTY":1,"TORRENT_PARTIAL":1})
+        state=p.scan_progress_results(self.store.directory)["scans"]["quick"]
+        self.assertEqual(state["checked"],2)
+        self.scan("quick")
+        self.assertEqual(p.scan_progress_results(self.store.directory)["scans"]["quick"]["reused"],2)
+
     def test_reclassify_no_media_reads(self):
         self.add(".nogallery",b"");self.add("empty.mp4",b"");self.add(".custom",b"")
         self.scan("quick",patterns=())

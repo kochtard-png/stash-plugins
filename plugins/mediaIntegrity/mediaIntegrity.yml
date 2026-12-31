@@ -1,6 +1,6 @@
 name: Media Integrity Checker
 description: Configure and start checks from the Integrity page. Native Stash scan tasks use CPU-only defaults.
-version: 0.1.18
+version: 0.1.19
 url: https://github.com/kochtard-png/stash-plugins
 settings:
   roots:
@@ -106,7 +106,7 @@ tasks:
     description: Regenerate CSV reports from the latest checkpoint including interrupted scans.
     defaultArgs:
       action: export
-  - name: Reclassify empty marker files
-    description: Update existing empty non-media marker findings and regenerate reports without reading media or enumerating folders.
+  - name: Reclassify markers and torrent placeholders
+    description: Update saved empty marker and qBittorrent placeholder classifications and regenerate reports without reading media or enumerating folders.
     defaultArgs:
       action: reclassify_markers

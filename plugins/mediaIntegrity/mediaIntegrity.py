@@ -35,7 +35,8 @@ IMAGES = set("jpg jpeg jpe jfif png apng gif webp bmp dib tif tiff heic heif hif
 AUDIO = set("mp3 m4a aac flac ogg opus wav wma aiff aif alac ac3 eac3 dts mka ape".split())
 ARCHIVES = {"zip", "cbz"}
 GPU_OK = {"DECODE_OK_VAAPI", "DECODE_OK_CUDA", "DECODE_OK_QSV"}
-GOOD = {"DECODE_OK", "ARCHIVE_CRC_OK", "READ_OK_UNVERIFIED", "IGNORED_MARKER"} | GPU_OK
+TORRENT_STATUSES = {"TORRENT_EMPTY", "TORRENT_PARTIAL"}
+GOOD = {"DECODE_OK", "ARCHIVE_CRC_OK", "READ_OK_UNVERIFIED", "IGNORED_MARKER"} | GPU_OK | TORRENT_STATUSES
 INDEX_MODES = {"full","archive","scenes","none"}
 # The original four values remain compatible with older queued/native tasks.
 VIDEO_MODES = {"cpu":("cpu",),"intel":("intel",),"nvidia":("nvidia",),"both":("intel","nvidia"),
@@ -244,9 +245,20 @@ def marker_patterns(value=None):
     return tuple(p.strip() for p in value.replace("\n",";").split(";") if p.strip())
 
 
+def torrent_placeholder(path,kind,size):
+    # qBittorrent uses a final .!qB suffix; do not confuse other similar names.
+    if kind=="other" and os.fsdecode(path).lower().endswith(".!qb"):
+        return "TORRENT_EMPTY" if size==0 else "TORRENT_PARTIAL"
+    return None
+
+TORRENT_DETAILS = {
+    "TORRENT_EMPTY":"Zero-byte qBittorrent placeholder; inferred from .!qB suffix, not content-validated",
+    "TORRENT_PARTIAL":"Readable qBittorrent partial-download filename; inferred from .!qB suffix, completeness not verified",
+}
+
 def ignored_marker(path, kind, size, patterns):
     # Only empty non-media regular files, never a missing/unreadable or empty media file.
-    return kind=="other" and size==0 and any(fnmatch.fnmatchcase(os.path.basename(os.fsdecode(path)),p) for p in patterns)
+    return kind=="other" and size==0 and not torrent_placeholder(path,kind,size) and any(fnmatch.fnmatchcase(os.path.basename(os.fsdecode(path)),p) for p in patterns)
 
 
 def gpu_input(gpu, devices):
@@ -558,7 +570,9 @@ def media_check(path, kind, ffprobe, ffmpeg, threads, timeout, gpu=None, devices
     return decode()
 
 def inspect(path, st, kind, mode, ffprobe, ffmpeg, threads, timeout, gpu=None, devices=None, patterns=None, reporter=None):
+    torrent=torrent_placeholder(path,kind,st.st_size)
     if st.st_size == 0:
+        if torrent: return torrent,TORRENT_DETAILS[torrent]
         if ignored_marker(path,kind,st.st_size,marker_patterns() if patterns is None else patterns):
             return "IGNORED_MARKER","Expected empty non-media marker; not content-validated"
         return "ZERO_BYTES","Empty regular file"
@@ -580,6 +594,7 @@ def inspect(path, st, kind, mode, ffprobe, ffmpeg, threads, timeout, gpu=None, d
             return "CHANGED","Read length differs from initial size"
     except OSError as exc:
         return "UNREADABLE",clean(exc)
+    if torrent: return torrent,TORRENT_DETAILS[torrent]
     if mode=="quick" or kind=="other":
         return "READ_OK_UNVERIFIED","All bytes read; content not decoded"
     if kind=="archive":
@@ -1273,7 +1288,9 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
             old=db.execute("SELECT stamp,status FROM records WHERE mode=? AND path=?",(mode,raw)).fetchone()
             marker=ignored_marker(path,kind,st.st_size,patterns)
             reuse=old and old[0]==stamp and action!="fresh" and old[1] not in ("CHANGED","MISSING","STAT_ERROR") and (action!="retry" or old[1] in GOOD)
-            if reuse and ((old[1]=="IGNORED_MARKER")!=marker or (old[1] in GPU_OK and not gpus)):
+            torrent=torrent_placeholder(path,kind,st.st_size)
+            if reuse and ((old[1]=="IGNORED_MARKER")!=marker or (old[1] in GPU_OK and not gpus)
+                          or (torrent and old[1] in ("ZERO_BYTES","READ_OK_UNVERIFIED") and old[1]!=torrent)):
                 reuse=False
             if reuse:
                 commit_result(raw,st,old[1],"",True)
@@ -2088,7 +2105,7 @@ def review_results(directory, args):
     folder=args.get("folder","")
     if mode not in ("full","quick"):
         raise ValueError("Invalid review mode")
-    if not isinstance(selection,str) or selection not in GOOD | FLAG | {"all","review","flagged","reviewed","unindexed","dvd","timestamp","priority","tolerant_complete","tolerant_failed","tolerant_inconclusive","tolerant_pending"}:
+    if not isinstance(selection,str) or selection not in GOOD | FLAG | {"all","review","flagged","reviewed","unindexed","dvd","timestamp","priority","tolerant_complete","tolerant_failed","tolerant_inconclusive","tolerant_pending","torrent"}:
         raise ValueError("Invalid review filter")
     if not isinstance(sort,str) or sort not in SORTS:
         raise ValueError("Invalid review sort")
@@ -2169,6 +2186,8 @@ def review_results(directory, args):
         elif selection.startswith("tolerant_"):
             where+=" AND "+TOLERANT_ELIGIBLE+" AND COALESCE("+tol+",'PENDING')=?"
             params.append(selection.split("_",1)[1].upper())
+        elif selection=="torrent":
+            where+=" AND r.status IN ('TORRENT_EMPTY','TORRENT_PARTIAL')"
         elif selection=="unindexed":
             where+=" AND "+(unindexed if index_coverage else "0")
         elif selection=="dvd":
@@ -2228,11 +2247,22 @@ def review_results(directory, args):
 def reclassify_markers(store,patterns):
     changed=0
     for mode in ("quick","full"):
-        rows=store.db.execute("SELECT path,status FROM records WHERE mode=? AND kind='other' AND size=0 AND status IN ('ZERO_BYTES','IGNORED_MARKER')",(mode,)).fetchall()
-        for raw,status in rows:
-            target="IGNORED_MARKER" if ignored_marker(raw,"other",0,patterns) else "ZERO_BYTES"
+        # Only reinterpret previously recorded empty/readable files. Keep
+        # genuine accessibility errors, missing paths and changed files flagged.
+        rows=store.db.execute("""SELECT path,status,size FROM records
+            WHERE mode=? AND kind='other' AND (
+              (size=0 AND status IN ('ZERO_BYTES','IGNORED_MARKER')) OR
+              (size>0 AND status='READ_OK_UNVERIFIED' AND substr(path,-4) IN (?,?,?,?)))""",
+            (mode,b".!qb",b".!qB",b".!Qb",b".!QB")).fetchall()
+        for raw,status,size in rows:
+            target=torrent_placeholder(raw,"other",size)
+            if target:
+                detail=TORRENT_DETAILS[target]
+            elif ignored_marker(raw,"other",size,patterns):
+                target,detail="IGNORED_MARKER","Expected empty non-media marker; not content-validated"
+            else:
+                target,detail="ZERO_BYTES","Empty regular file"
             if target!=status:
-                detail="Expected empty non-media marker; not content-validated" if target=="IGNORED_MARKER" else "Empty regular file"
                 store.db.execute("UPDATE records SET status=?,detail=? WHERE mode=? AND path=?",(target,detail,mode,raw))
                 changed+=1
         store.db.commit()

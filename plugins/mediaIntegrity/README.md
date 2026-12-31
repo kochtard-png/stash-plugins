@@ -223,11 +223,29 @@ Empty files matching the **Ignored empty marker filenames** patterns
 files. Empty recognized media, missing and unreadable files remain flagged.
 Patterns are semicolon-separated basename globs, case-sensitive; do not
 use a broad pattern such as `*` unless intentional. A nonmatching pattern
-disables exceptions. Run **Reclassify empty marker files** (or the equivalent
+disables exceptions. Run **Reclassify markers and torrent placeholders** (or the equivalent
 in Submit a check) to update existing empty-file findings and reports
 without enumerating or reading media. This job uses the normal Stash task
 queue and scan lock, so run it after any active integrity scan. It does
 not delete, change or acknowledge files. Existing inventories remain intact.
+
+### qBittorrent placeholders (v0.1.19)
+
+Files ending in `.!qB` (case-insensitive) are classified as
+**Empty torrent placeholder** (zero bytes) or **Incomplete torrent download**
+(nonempty and readable). These are filename-based classifications, not
+confirmation of download activity or the state of the underlying media.
+They are excluded from Needs review and Priority review, and remain visible
+in All checked files and the clickable Torrent placeholders / downloads
+filter. Unreadable, missing and changed paths still need review. Nonempty
+placeholders receive the usual full-file readability check on new scans.
+
+Run **Reclassify markers and torrent placeholders** after the active scan
+ends to reinterpret existing empty and previously byte-readable results
+in both scan modes without reading media or rebuilding the inventory.
+Existing accessibility errors are preserved. This uses stored metadata,
+so it does not establish whether an old placeholder still exists.
+No files are deleted, renamed, repaired, or marked manually reviewed.
 
 ## Select cross-check coverage per run (v0.1.8)
 
