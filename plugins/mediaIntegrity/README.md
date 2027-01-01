@@ -573,3 +573,14 @@ media or enumerating folders. Their per-type new-versus-reused split is
 not recoverable and is displayed as unknown. The calculation can take
 time for a very large inventory. Index-only refresh also updates found
 counts from the merged path set without modifying media results.
+
+### Compact progress layout (v0.1.25)
+
+The main scan totals and running settings use responsive grids. On wide
+screens, the five worker cards fit side by side; narrower screens reflow.
+Worker headings and status badges stay on one line. Folder paths and
+filenames each occupy a single line with independent ellipses, and hovering
+or focusing the path shows the complete path without resizing the card.
+The adaptive worker has a shorter card heading, with assignment details
+in its status tooltip. Idle cards remain compact. These are display-only
+changes: scan scheduling, stored results and validation behavior are unchanged.

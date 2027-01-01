@@ -185,13 +185,21 @@
     export:"Exporting reports",done:"Scan complete",incomplete:"Finished — incomplete coverage",interrupted:"Interrupted — resume to continue",legacy:"Previous scan"};
   const workerStages={reading:"Reading file",probing:"Probing media",hardware:"Hardware decoding",software:"Software decoding",fallback:"CPU fallback",archive:"Validating archive CRC"};
   function WorkerPanel({slot,job,serverTime,active,stats,intelBackend}) {
-    const title=slot==="cpu"?"CPU media worker":slot==="cpu_video"?"CPU video worker":slot==="archive"?"ZIP-priority adaptive worker":slot==="intel"&&intelBackend==="qsv"?"Intel QSV":gpuNames[slot];
-    const throughput=stats?h("div",{className:"mi-worker-stats"},
+    const title=slot==="cpu"?"CPU media worker":slot==="cpu_video"?"CPU video worker":slot==="archive"?"Adaptive worker":slot==="intel"&&intelBackend==="qsv"?"Intel QSV":gpuNames[slot];
+    const fullTitle=slot==="archive"?"ZIP-priority adaptive worker":title;
+    const throughput=stats?h("div",{className:"mi-worker-stats mi-worker-throughput"},
       tile("File avg",bps(stats.current_bps)),tile("Last 30s",bps(stats.recent_bps)),tile("Scan avg",bps(stats.average_bps))):null;
-    if(!job)return h("div",{className:"mi-worker mi-worker-"+slot},
-      h("div",{className:"mi-progress-phase"},h("strong",null,title),h("span",{className:"mi-status mi-neutral"},active?"Idle":"Finished")),
+    if(!job)return h("div",{className:"mi-worker mi-worker-idle mi-worker-"+slot},
+      h("div",{className:"mi-progress-phase mi-worker-heading"},h("strong",{title:fullTitle},title),h("span",{className:"mi-status mi-neutral"},active?"Idle":"Finished")),
       h("small",null,num(stats?.files)+" newly checked · "+bytes(stats?.bytes)),throughput);
+    const path=job.path||"";
+    const slash=path.lastIndexOf("/");
+    const folder=slash>=0?path.slice(0,slash+1):"";
+    const filename=path.slice(slash+1)||path;
     const stage=job.stage;
+    const assignment=slot==="archive"&&job.kind?(job.kind==="archive"?"Archive priority":"Adaptive assignment: "+(fileKindNames[job.kind]||job.kind)):null;
+    const status=active?(workerStages[stage]||"Starting — awaiting telemetry"):"Last assigned";
+    const compactStatus=active&&slot==="archive"&&job.kind?(stage==="software"?({video:"Video · CPU",image:"Image · CPU",audio:"Audio · CPU"}[job.kind]||status):stage==="archive"?"Archive CRC":status):status;
     const progressKnown=Number.isFinite(job.total)&&job.total>0&&Number.isFinite(job.done);
     const percent=progressKnown?100*Math.min(1,Math.max(0,job.done/job.total)):null;
     const fileElapsed=job.started?duration((active?serverTime:job.updated??job.started)-job.started):"—";
@@ -201,16 +209,19 @@
     const eta=progressKnown&&Number.isFinite(recent)&&recent>0?duration(Math.max(0,job.total-job.done)/recent):"—";
     const progressLabel=job.unit==="bytes"?(stage==="archive"?"Uncompressed bytes: ":"Bytes read: ")+bytes(job.done)+" / "+bytes(job.total):job.unit==="seconds"?"Decoded timestamp: "+duration(job.done)+" / "+duration(job.total):null;
     return h("div",{className:"mi-worker mi-worker-"+slot},
-      h("div",{className:"mi-progress-phase"},
-        h("strong",null,title),
-        h("span",{className:"mi-status "+(stage==="fallback"?"mi-review":stage==="hardware"?"mi-good":"mi-neutral")},active?(workerStages[stage]||"Starting — awaiting telemetry"):"Last assigned")),
-      slot==="archive"&&job.kind?h("small",null,job.kind==="archive"?"Archive priority":"Adaptive assignment: "+(fileKindNames[job.kind]||job.kind)):null,
-      h("div",{className:"mi-worker-path"},job.path),
+      h("div",{className:"mi-progress-phase mi-worker-heading"},
+        h("strong",{title:fullTitle},title),
+        h("span",{className:"mi-status "+(stage==="fallback"?"mi-review":stage==="hardware"?"mi-good":"mi-neutral"),title:assignment?status+" · "+assignment:status},compactStatus)),
+      h("div",{className:"mi-worker-path",tabIndex:0,role:"group","aria-label":path},
+        h("div",{className:"mi-worker-path-folder","aria-hidden":true},folder),
+        h("div",{className:"mi-worker-path-name","aria-hidden":true},filename),
+        h("div",{className:"mi-worker-full-path","aria-hidden":true},path)),
       h("div",{className:"mi-progress-phase"},h("small",null,"File size: "+bytes(job.size)),percent!==null?h("strong",null,percent.toFixed(1)+"%"):null),
       active?h("progress",{className:"mi-scan-bar",max:100,...(percent===null?{}:{value:percent}),"aria-label":(slot==="cpu"?"CPU media":slot==="cpu_video"?"CPU video":slot==="archive"?"ZIP-priority":gpuNames[slot])+" file stage progress"}):null,
       progressLabel?h("small",null,progressLabel):null,
-      h("div",{className:"mi-worker-stats"},
-        tile("File elapsed",fileElapsed),tile("Stage avg",rate>0?(job.unit==="seconds"?rate.toFixed(1)+"×":bps(rate)):"—"),tile("Stage ETA",eta),
+      h("div",{className:"mi-worker-stats mi-worker-stage-stats"},
+        tile("File elapsed",fileElapsed),tile("Stage ETA",eta),
+        tile("Stage avg",rate>0?(job.unit==="seconds"?rate.toFixed(1)+"×":bps(rate)):"—"),
         tile("Stage last 30s",recent!=null?(job.unit==="seconds"?recent.toFixed(1)+"×":bps(recent)):"—")),
       throughput,h("small",null,stats?num(stats.files)+" newly checked · "+bytes(stats.bytes):""),
       job.reason?h("details",{className:"mi-worker-reason"},h("summary",null,stage==="fallback"?"CPU fallback reason":"Decoder retry reason"),h("div",null,job.reason)):null);
@@ -291,14 +302,17 @@
       h(React.Fragment,null,
         h("div",{className:"mi-run-config"},
           h("strong",null,state.active?"Running check settings":"Last check settings"),
-          h("div",null,actionNames[state.action]??(mode==="full"?"Full — exact task not recorded":"Quick — exact task not recorded")),
-          h("div",null,"Video decoder requested: "+(mode==="quick"?"Not applicable — readability only":requestedDecoder(state))),
-          mode==="full"&&state.video_workers?.length?h("div",null,"Available video workers: "+selectedNames(state.video_workers)+" ("+state.video_workers.length+")"):null,
-          state.gpu_requested?.includes("intel")?h("div",null,"Intel backend: "+(state.intel_backend==="qsv"?"QSV":"VAAPI")):null,
-          state.gpu_requested?.length?h("div",null,"GPU frame mode: "+(state.resident?"Experimental GPU-resident; download fallback":"Explicit frame download")):null,
-          state.archive_worker?h("div",null,"ZIP-priority adaptive worker enabled — assists the least-complete available file type after archives."):null,
-          h("div",null,"Stash cross-check: "+(state.index_mode?indexNames[scope]:"Not recorded")),
-          state.roots?.length?h("div",null,"Scan roots: "+state.roots.join("; ")):null),
+          h("dl",{className:"mi-run-config-grid"},
+            ...[
+              ["Check type",actionNames[state.action]??(mode==="full"?"Full — exact task not recorded":"Quick — exact task not recorded")],
+              ["Video decoder requested",mode==="quick"?"Not applicable — readability only":requestedDecoder(state)],
+              mode==="full"&&state.video_workers?.length?["Available video workers",selectedNames(state.video_workers)+" ("+state.video_workers.length+")"]:null,
+              state.gpu_requested?.includes("intel")?["Intel backend",state.intel_backend==="qsv"?"QSV":"VAAPI"]:null,
+              state.gpu_requested?.length?["GPU frame mode",state.resident?"Experimental GPU-resident; download fallback":"Explicit frame download"]:null,
+              state.archive_worker?["ZIP-priority adaptive worker","Enabled — adaptive after archives"]:null,
+              ["Stash cross-check",state.index_mode?indexNames[scope]:"Not recorded"],
+              state.roots?.length?["Scan roots",state.roots.join("; ")]:null
+            ].filter(Boolean).map(([label,value])=>h("div",{key:label},h("dt",null,label+":"),h("dd",null,value))))),
         h("h4",{className:"mi-media-heading"},"Media file checks"),
         h("div",{className:"mi-progress-phase"},h("strong",null,state.reconciling&&state.phase==="checking"?"Reconciling indexed-only files":phase||"Unknown phase"),
           percentage!==null?h("strong",null,percentage.toFixed(1)+"%"+(provisional?" of physical inventory":"")):null),
@@ -308,7 +322,7 @@
           state.index_reused?h("div",null,"Stash index: "+(state.index_at?new Date(state.index_at).toLocaleString():"saved")):null,
           h("small",null,"New files or changed Stash associations may be absent. Run a normal scan to refresh both.")):null,
         !legacy?h("progress",{className:"mi-scan-bar",max:100,...(percentage!==null?{value:percentage}:state.active?{}:{value:0}),"aria-label":"Files processed"}):null,
-        h("div",{className:"mi-progress-stats"},
+        h("div",{className:"mi-progress-stats mi-media-summary"},
           tile(known?(provisional?"Physical files":"Total files"):"Discovered",legacy?"—":num(state.total??state.discovered)),
           tile("Processed",num(processed)),tile("Remaining",state.remaining==null?"—":num(state.remaining)),
           tile("Newly checked",num(state.checked)),tile("Reused",num(state.reused)),
