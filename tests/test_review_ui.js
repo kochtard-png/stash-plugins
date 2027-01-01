@@ -18,7 +18,7 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../plugins/mediaIntegrit
 assert.equal(route,"/plugin/media-integrity");
 assert.ok(patches["MainNavBar.UtilityItems"]);
 assert.ok(patches.SettingsToolsSection);
-function tree(state){values=state;index=0;updates=[];effects=[];return render();}
+function tree(state,show=true,background=false){values=state.slice();values[33]=show;values[34]=background;index=0;updates=[];effects=[];return render();}
 function flatten(v){
  if(v==null||typeof v==="boolean")return "";
  if(Array.isArray(v))return v.map(flatten).join(" ");
@@ -99,7 +99,7 @@ assert.equal(request.variables.args.action,"fresh");
 assert.equal(request.variables.args.gpu_mode,"nvidia");
 const activeLaunch=nodes(tree([...base,"path","",false,"",live,"","resume_full_index","all",false,"Last submitted — Stash job 65."]),"section").find(n=>n.props.className?.includes("mi-launch"));
 assert.ok(activeLaunch);
-assert.match(flatten(activeLaunch),/An integrity check is already running/);
+assert.match(flatten(activeLaunch),/A native integrity task is running/);
 assert.match(flatten(activeLaunch),/Last submitted — Stash job 65/);
 assert.equal(nodes(activeLaunch,"select").length,0);
 assert.equal(nodes(activeLaunch,"input").length,0);
@@ -366,3 +366,21 @@ nodes(legacyTypesView,"button").find(b=>flatten(b)==="Calculate file-type totals
 assert.equal(request.variables.args.action,"file_types");
 assert.equal(request.variables.args.run,"legacy");
 console.log("PASS: per-type progress, totals and manual legacy calculation");
+
+const unloaded=tree(base,false,true);
+assert.match(flatten(unloaded),/Load results/);
+request=null;effects[1]();
+assert.equal(request,null,"Do not fetch review rows automatically");
+const bg=tree([...base,"path","",false,"",null,"","full","all"],false,true);
+nodes(bg,"button").find(b=>flatten(b)==="Start check").props.onClick();
+assert.equal(request.variables.args.action,"start_background");
+assert.equal(request.variables.args.scan_action,"full");
+const paused={...live,scans:{full:{...live.scans.full,active:false,phase:"paused",can_continue:true}}};
+const continuation=tree([...base,"path","",false,"",paused,""],false,true);
+nodes(continuation,"button").find(b=>flatten(b)==="Continue check").props.onClick();
+assert.equal(request.variables.args.scan_action,"continue_full");
+assert.equal(request.variables.args.action,"start_background");
+const bgRunning=tree([...base,"path","",false,"",{...live,background:{active:true,phase:"running"}},""],false,true);
+nodes(bgRunning,"button").find(b=>flatten(b)==="Pause check").props.onClick();
+assert.equal(request.variables.args.action,"pause_background");
+console.log("PASS: lazy review, background launch, pause and continuation controls");
