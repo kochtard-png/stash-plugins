@@ -182,7 +182,7 @@
     return (days?days+"d ":"")+(hours||days?hours+"h ":"")+(mins||hours||days?mins+"m ":"")+(!days&&!hours?secs+"s":"").trimEnd();
   };
   const phases={inventory:"Discovering files",index:"Cross-checking Stash index",checking:"Checking files",waiting_index:"Physical checks finished — waiting for Stash index",
-    export:"Exporting reports",done:"Scan complete",incomplete:"Finished — incomplete coverage",interrupted:"Interrupted — resume to continue",legacy:"Previous scan"};
+    export:"Exporting reports",done:"Scan complete",incomplete:"Finished — incomplete coverage",interrupted:"Interrupted — resume to continue",paused:"Paused — ready to continue",legacy:"Previous scan"};
   const workerStages={reading:"Reading file",probing:"Probing media",hardware:"Hardware decoding",software:"Software decoding",fallback:"CPU fallback",archive:"Validating archive CRC"};
   function WorkerPanel({slot,job,serverTime,active,stats,intelBackend}) {
     const title=slot==="cpu"?"CPU media worker":slot==="cpu_video"?"CPU video worker":slot==="archive"?"Adaptive worker":slot==="intel"&&intelBackend==="qsv"?"Intel QSV":gpuNames[slot];
@@ -294,10 +294,11 @@
     const phase=legacy?(state.complete?"Scan complete (previous version)":"Incomplete checkpoint (previous version)"):phases[state?.phase];
     return h("section",{className:"mi-progress-panel","aria-label":"Live scan progress"},
       h("div",{className:"mi-progress-head"},h("h3",null,"Scan progress"),
-        h("span",{className:"mi-status "+((state?.active||index?.active)?"mi-good":"mi-neutral")},index?.active&&!state?.active?"Index-only task running":state?.active?(error?"Last known running":"Running"):state?.phase==="interrupted"?"Stopped":"Latest checkpoint"),
+        h("span",{className:"mi-status "+((state?.active||index?.active)?"mi-good":"mi-neutral")},index?.active&&!state?.active?"Index-only task running":state?.active?(error?"Last known running":"Running"):state?.phase==="paused"?"Paused":state?.phase==="interrupted"?"Stopped":"Latest checkpoint"),
         h("small",null,error?"Refresh failed — showing last known progress":snapshot?"Auto-refresh · 10 seconds":"Connecting…")),
       error?h("p",{role:"alert",className:"mi-progress-error"},error):null,
       otherActive?h("div",{className:"mi-other-scan"},h("span",null,(other==="quick"?"Quick readability":"Full integrity")+" scan is running."),btn("View running scan",()=>onSwitch(other))):null,
+      state?.background?h("p",{className:"mi-footnote"},"Background check: Stash tasks can run concurrently; index associations are a snapshot and may require refresh."):null,
       !state?h("p",null,snapshot?"No scan has been started for this mode.":"Waiting for progress…"):
       h(React.Fragment,null,
         h("div",{className:"mi-run-config"},
@@ -482,7 +483,7 @@
     const [page,setPage]=useState(1);
     const [refresh,setRefresh]=useState(0);
     const [data,setData]=useState(null);
-    const [loading,setLoading]=useState(true);
+    const [loading,setLoading]=useState(false);
     const [error,setError]=useState("");
     const [sort,setSort]=useState("path");
     const [group,setGroup]=useState("");
@@ -508,6 +509,8 @@
     const [statuses,setStatuses]=useState([]);
     const [hideReviewed,setHideReviewed]=useState(false);
     const [folder,setFolder]=useState(null);
+    const [showResults,setShowResults]=useState(false);
+    const [backgroundMode,setBackgroundMode]=useState(true);
     const indexOnly=/^(resume|restart)_index_(full|quick)$/.test(scanAction);
     const maintenance=scanAction==="reclassify_markers"||indexOnly;
     const fullAction=!maintenance&&!scanAction.includes("quick");
@@ -515,7 +518,7 @@
     const checkType=maintenance?scanAction==="reclassify_markers"?"maintenance":scanAction:fullAction?"full":"quick";
     const discovery=scanAction.endsWith("_index")?"index":scanAction.endsWith("_files")?"files":scanAction.startsWith("resume_")?"saved":"refresh";
     const discoveryLabel=d=>indexMode==="none"?(d==="saved"||d==="index"?"Reuse file inventory (no Stash index)":"Refresh file inventory (no Stash index)"):discoveryNames[d];
-    const scanRunning=Boolean(live?.scans?.full?.active || live?.scans?.quick?.active || live?.scans?.full?.index_progress?.active || live?.scans?.quick?.index_progress?.active);
+    const scanRunning=Boolean(live?.background?.active || live?.scans?.full?.active || live?.scans?.quick?.active || live?.scans?.full?.index_progress?.active || live?.scans?.quick?.index_progress?.active);
     const chosenDecoder=fullAction?gpuMode:"cpu";
     const decoderSlots=decoderSelections[chosenDecoder]??decoderSelections.cpu;
     const toggleDecoder=(slot,checked)=>{
@@ -526,6 +529,26 @@
     };
     const useArchiveWorker=fullAction&&archiveWorker;
     const selectionSummary=maintenance?actionNames[scanAction]:actionNames[scanAction]+" · "+(fullAction?gpuNames[chosenDecoder].replace("Intel VAAPI",intelBackend==="qsv"?"Intel QSV":"Intel VAAPI"):"No video decoding")+" · "+indexNames[indexMode]+(fullAction&&decoderSlots.includes("intel")?" · Intel "+intelBackend.toUpperCase():"")+(fullAction&&resident&&decoderSlots.some(s=>s!=="cpu")?" · Experimental GPU-resident":"")+(useArchiveWorker?" · ZIP-priority adaptive worker":"");
+    const refreshProgress=async()=>{
+      const response=await client.mutate({mutation:operation,variables:{args:{action:"progress"}},fetchPolicy:"no-cache"});
+      const value=response.data?.runPluginOperation;
+      if(!value?.scans)throw new Error("Invalid progress response");
+      setLive(value);setLiveError("");
+    };
+    const backgroundControl=async(action,scanMode)=>{
+      if(submitting)return;
+      setSubmitting(true);setSubmitError("");
+      try{
+        const args=scanMode?{action:"start_background",scan_action:"continue_"+scanMode}:{action};
+        const response=await client.mutate({mutation:operation,variables:{args}});
+        const value=response.data?.runPluginOperation;
+        if(scanMode?!value?.background:!value?.requested)throw new Error("Request not confirmed");
+        setSubmitMessage(scanMode?"Continuing saved scan — previously completed files will not be revisited.":action==="pause_background"?"Pause requested — saving the checkpoint.":"Stop requested — saving the checkpoint.");
+        if(scanMode){setShowResults(false);switchMode(scanMode);}
+        await refreshProgress();
+      }catch(err){setSubmitError(err.message||"Unable to control check");}
+      finally{setSubmitting(false);}
+    };
     const submitScan=async()=>{
       if(submitting||scanRunning)return;
       setSubmitting(true);setSubmitMessage("");setSubmitError("");
@@ -533,10 +556,18 @@
         const actionName=actionNames[scanAction];
         const gpu=fullAction?gpuMode:"cpu";
         const description="Media Integrity Checker: "+actionName+(!maintenance?" ("+(fullAction?gpuNames[gpu].replace("Intel VAAPI",intelBackend==="qsv"?"Intel QSV":"Intel VAAPI")+(decoderSlots.includes("intel")?" / "+intelBackend.toUpperCase():"")+(resident&&decoderSlots.some(s=>s!=="cpu")?" / GPU-resident":""):"No video decoding")+"; "+indexNames[indexMode]+(useArchiveWorker?"; ZIP-priority adaptive worker":"")+")":"");
-        const result=await client.mutate({mutation:queueTask,variables:{args:{action:scanAction,gpu_mode:gpu,index_mode:indexMode,archive_worker:useArchiveWorker,intel_backend:fullAction?intelBackend:"vaapi",resident:fullAction&&resident&&decoderSlots.some(s=>s!=="cpu")},description}});
-        const id=result.data?.runPluginTask;
-        if(id==null||id==="")throw new Error("Stash did not return a task ID");
-        setSubmitMessage("Last submitted — Stash job "+id+": "+selectionSummary+".");
+        const args={action:scanAction,gpu_mode:gpu,index_mode:indexMode,archive_worker:useArchiveWorker,intel_backend:fullAction?intelBackend:"vaapi",resident:fullAction&&resident&&decoderSlots.some(s=>s!=="cpu")};
+        if(backgroundMode&&!maintenance){
+          const result=await client.mutate({mutation:operation,variables:{args:{...args,action:"start_background",scan_action:scanAction}}});
+          if(!result.data?.runPluginOperation?.background)throw new Error("Background launch not confirmed");
+          setSubmitMessage("Background check submitted: "+selectionSummary+".");
+          await refreshProgress();
+        }else{
+          const result=await client.mutate({mutation:queueTask,variables:{args,description}});
+          const id=result.data?.runPluginTask;
+          if(id==null||id==="")throw new Error("Stash did not return a task ID");
+          setSubmitMessage("Last submitted — Stash job "+id+": "+selectionSummary+".");
+        }
         if(indexOnly)switchMode(scanAction.endsWith("_quick")?"quick":"full");
         else if(!maintenance)switchMode(fullAction?"full":"quick");
       }catch(err){setSubmitError(err.message||"Unable to queue check");}
@@ -578,6 +609,7 @@
       finally {setMutating(false);}
     };
     useEffect(()=>{
+      if(!showResults){setLoading(false);return;}
       let active=true;
       setLoading(true);setError("");
       client.mutate({mutation:operation,variables:{args:{action:"review",mode,filter,statuses,hide_reviewed:hideReviewed,folder:folder?.key||"",search,page,sort,group,page_size:pageSize}},
@@ -590,7 +622,7 @@
       }).catch(err=>{if(active)setError(err.message||"Unable to load results");})
         .finally(()=>{if(active)setLoading(false);});
       return ()=>{active=false;};
-    },[client,mode,filter,statuses,hideReviewed,folder,search,page,refresh,sort,group,pageSize]);
+    },[client,mode,filter,statuses,hideReviewed,folder,search,page,refresh,sort,group,pageSize,showResults]);
     useEffect(()=>{setSelected([]);setBulkConfirm(null);setBulkMessage("");},[mode,filter,statuses,hideReviewed,folder,search,group]);
     const selectRows=(rows,checked)=>{
       const usable=rows.filter(r=>r.reviewable&&r.key&&r.token);
@@ -637,7 +669,14 @@
     const launch=h("section",{className:"mi-progress-panel mi-launch"+(scanRunning?" mi-launch-active":"")},
       !scanRunning?h(React.Fragment,null,
         h("h3",null,"Start a check"),
-        h("p",{className:"mi-launch-intro"},"Configure and queue a check here. No need to start another task from Stash Settings."),
+        ...Object.entries(live?.scans??{}).filter(([,state])=>state.can_continue).map(([scanMode,state])=>h("div",{key:scanMode,className:"mi-launch-summary"},
+          h("div",null,h("strong",null,state.phase==="paused"?"Paused checkpoint":"Unfinished checkpoint"),h("div",null,scanMode==="full"?"Full integrity check":"Quick readability check"),
+            h("small",null,num((state.checked??0)+(state.reused??0))+" processed. Continue without checking completed paths again; changes and new files require a normal scan.")),
+          btn(submitting?"Submitting…":"Continue check",()=>backgroundControl("continue",scanMode),submitting))),
+        live?.background?.phase==="failed"?h("p",{role:"alert",className:"mi-progress-error"},live.background.error):null,
+        h("p",{className:"mi-launch-intro"},"Configure and start a check here."),
+        !maintenance?h("label",null,h("input",{type:"checkbox",checked:backgroundMode,onChange:e=>setBackgroundMode(e.target.checked)})," Run in background (leave Stash task queue free)"):null,
+        !maintenance&&backgroundMode?h("small",null,"Stash index reflects a point-in-time scan; concurrent catalog changes may require a later index refresh. Automatic tagging is disabled in background mode."):null,
         h("div",{className:"mi-launch-grid"},
           h("label",{className:"mi-launch-field"},"Check type",h("select",{className:"form-control",value:checkType,onChange:e=>setScanAction(e.target.value==="maintenance"?"reclassify_markers":e.target.value)},
             h("option",{value:"full"},"Full — read and decode media"),
@@ -683,10 +722,13 @@
           h("small",null,!reuse?"Fresh and retry checks refresh discovery.":indexMode==="none"?"Refresh inventory discovers new files. Reuse inventory skips enumeration; new files may be missed.":"Refresh both discovers new files and updates Stash associations. Reuse snapshots to skip expensive discovery stages; newly added files or changed associations may be missed."),
           (discovery==="saved"||discovery==="files")&&indexMode!=="none"?h("small",null,"A completed index snapshot for this same cross-check mode is required. To change mode, choose refresh Stash index."):null):null,
         h("div",{className:"mi-launch-summary"},
-          h("div",null,h("strong",null,"Will queue"),h("div",null,selectionSummary),
+          h("div",null,h("strong",null,backgroundMode&&!maintenance?"Will start in background":"Will queue"),h("div",null,selectionSummary),
             !maintenance?h("small",null,"Discovery: "+discoveryLabel(discovery)):null),
-          btn(submitting?"Submitting…":"Queue check",submitScan,submitting))):null,
-      scanRunning?h("p",{role:"status",className:"mi-progress-error"},"An integrity check is already running. Wait for it to finish or stop it in the Stash task queue before submitting another."):null,
+          btn(submitting?"Submitting…":backgroundMode&&!maintenance?"Start check":"Queue check",submitScan,submitting))):null,
+      scanRunning?live?.background?.active?h("div",{className:"mi-run"},h("span",null,"Background integrity check — Stash queue remains available."),
+        btn("Pause check",()=>backgroundControl("pause_background"),submitting||live.background.phase!=="running"),
+        btn("Stop check",()=>backgroundControl("stop_background"),submitting||live.background.phase!=="running")):
+        h("p",{role:"status",className:"mi-progress-error"},"A native integrity task is running. Stop it in the Stash task queue before continuing."):null,
       submitMessage?h("p",{role:"status"},submitMessage):null,
       submitError?h("p",{role:"alert",className:"mi-progress-error"},submitError):null);
     const controls=h("div",{className:"mi-controls"},
@@ -722,6 +764,7 @@
         filterTile(resultScope==="archive"?"Media without Stash file record":"Unindexed media",scan.unindexed_media==null?"Unknown":num(scan.unindexed_media),"unindexed","",indexedUnknown),
         tile("Newly checked",num(scan.checked)),tile("Reused",num(scan.reused)));
       const heading=h("div",{className:"mi-run"},
+        live?.scans?.[mode]?.background?h("div",{className:"mi-root"},"Background snapshot: Stash associations and completed files can change during the check or while paused. Refresh discovery to verify current coverage."):null,
         h("span",{className:"mi-status "+(scan.complete?"mi-good":"mi-neutral")},scan.complete?"Scan complete":"Incomplete — live or interrupted"),
         h("span",null,"Started: "+new Date(scan.started).toLocaleString()),
         h("span",null,"Index cross-check: "+(resultScope==="none"?"Skipped":scan.index_complete?"Complete":"Not complete")+" · "+indexNames[resultScope]),
@@ -814,7 +857,7 @@
     return h("section",{className:"mi-page"},
       h("h2",null,"Media Integrity Checker"),
       viewer?h(ReviewViewer,{key:viewer.row.key,row:viewer.row,mode:viewer.mode,client,mutating,onClose:()=>setViewer(null),onReview:async()=>{await toggleReview(viewer.row,viewer.mode);setViewer(null);}}):null,
-      launch,h(ProgressPanel,{snapshot:live,mode,error:liveError,onSwitch:switchMode,client}),controls,folder?h("div",{className:"mi-folder-active"},h("strong",null,"Folder: "),h("span",null,folder.path),btn("Clear folder filter",clearFolder)):null,actionError?h("div",{role:"alert",className:"alert alert-danger"},actionError):null,content,
+      launch,h(ProgressPanel,{snapshot:live,mode,error:liveError,onSwitch:switchMode,client}),h("div",{className:"mi-run"},!showResults?h("label",null,"View scan ",h("select",{className:"form-control",value:mode,onChange:changeMode},h("option",{value:"full"},"Full integrity check"),h("option",{value:"quick"},"Quick readability check"))):null,btn(showResults?"Hide results":"Load results",()=>setShowResults(v=>!v))),showResults?controls:null,showResults&&folder?h("div",{className:"mi-folder-active"},h("strong",null,"Folder: "),h("span",null,folder.path),btn("Clear folder filter",clearFolder)):null,actionError?h("div",{role:"alert",className:"alert alert-danger"},actionError):null,showResults?content:null,
       h("p",{className:"mi-footnote"},"Latest checkpoint for each scan mode. Mark reviewed acknowledges a specific check; it does not repair media or change the recorded result. A new check can reopen a finding. Decoder errors need manual review; unindexed files and readable-only checks do not prove corruption."));
   }
   api.register.route(route,Results);
