@@ -511,6 +511,29 @@
     const [folder,setFolder]=useState(null);
     const [showResults,setShowResults]=useState(false);
     const [backgroundMode,setBackgroundMode]=useState(true);
+    const [progressMode,setProgressMode]=useState("full");
+    const [stashStatus,setStashStatus]=useState("any");
+    const [fileKind,setFileKind]=useState("any");
+    const [stashId,setStashId]=useState("");
+    const [checkedFrom,setCheckedFrom]=useState("");
+    const [checkedTo,setCheckedTo]=useState("");
+    const [advancedFilters,setAdvancedFilters]=useState(false);
+    const [advancedDraft,setAdvancedDraft]=useState({id:"",from:"",to:""});
+    const updateAdvanced=(key,value)=>setAdvancedDraft(old=>({...old,[key]:value}));
+    const applyAdvanced=e=>{e.preventDefault();setStashId(advancedDraft.id);setCheckedFrom(advancedDraft.from);setCheckedTo(advancedDraft.to);setPage(1);};
+    const extraFilters=stashStatus!=="any"||fileKind!=="any"||!!stashId||!!checkedFrom||!!checkedTo;
+    const changeExtra=(setter,value)=>{setter(value);setPage(1);};
+    const clearExtra=()=>{setStashStatus("any");setFileKind("any");setStashId("");setCheckedFrom("");setCheckedTo("");setAdvancedDraft({id:"",from:"",to:""});setPage(1);};
+    const toggleSort=(first,reverse)=>{setSort(sort===first?reverse:first);setPage(1);};
+    const sortable=(title,first,reverse,firstDirection="ascending")=>{
+      const direction=sort===first?firstDirection:sort===reverse?(firstDirection==="ascending"?"descending":"ascending"):"none";
+      return h("th",{key:title,scope:"col","aria-sort":direction},h("button",{type:"button",className:"mi-sort-heading",onClick:()=>toggleSort(first,reverse),title:"Sort by "+title},
+        title,h("span",{"aria-hidden":true},direction==="ascending"?" ↑":direction==="descending"?" ↓":" ↕")));
+    };
+    const currentMode=Object.keys(live?.scans??{}).find(k=>live.scans[k].active||live.scans[k].index_progress?.active);
+    const scanMode=currentMode||progressMode;
+    const activeScan=live?.scans?.[currentMode];
+    const livePercent=activeScan?.total?Math.min(100,100*((activeScan.checked??0)+(activeScan.reused??0))/activeScan.total):null;
     const indexOnly=/^(resume|restart)_index_(full|quick)$/.test(scanAction);
     const maintenance=scanAction==="reclassify_markers"||indexOnly;
     const fullAction=!maintenance&&!scanAction.includes("quick");
@@ -544,7 +567,7 @@
         const value=response.data?.runPluginOperation;
         if(scanMode?!value?.background:!value?.requested)throw new Error("Request not confirmed");
         setSubmitMessage(scanMode?"Continuing saved scan — previously completed files will not be revisited.":action==="pause_background"?"Pause requested — saving the checkpoint.":"Stop requested — saving the checkpoint.");
-        if(scanMode){setShowResults(false);switchMode(scanMode);}
+        if(scanMode){setShowResults(false);setProgressMode(scanMode);}
         await refreshProgress();
       }catch(err){setSubmitError(err.message||"Unable to control check");}
       finally{setSubmitting(false);}
@@ -568,8 +591,8 @@
           if(id==null||id==="")throw new Error("Stash did not return a task ID");
           setSubmitMessage("Last submitted — Stash job "+id+": "+selectionSummary+".");
         }
-        if(indexOnly)switchMode(scanAction.endsWith("_quick")?"quick":"full");
-        else if(!maintenance)switchMode(fullAction?"full":"quick");
+        if(indexOnly)setProgressMode(scanAction.endsWith("_quick")?"quick":"full");
+        else if(!maintenance)setProgressMode(fullAction?"full":"quick");
       }catch(err){setSubmitError(err.message||"Unable to queue check");}
       finally{setSubmitting(false);}
     };
@@ -612,7 +635,7 @@
       if(!showResults){setLoading(false);return;}
       let active=true;
       setLoading(true);setError("");
-      client.mutate({mutation:operation,variables:{args:{action:"review",mode,filter,statuses,hide_reviewed:hideReviewed,folder:folder?.key||"",search,page,sort,group,page_size:pageSize}},
+      client.mutate({mutation:operation,variables:{args:{action:"review",mode,filter,statuses,hide_reviewed:hideReviewed,folder:folder?.key||"",search,page,sort,group,page_size:pageSize,stash_status:stashStatus,file_kind:fileKind,stash_id:stashId,checked_from:checkedFrom,checked_to:checkedTo}},
         fetchPolicy:"no-cache"}).then(result=>{
         if(!active)return;
         const value=result.data?.runPluginOperation;
@@ -622,8 +645,8 @@
       }).catch(err=>{if(active)setError(err.message||"Unable to load results");})
         .finally(()=>{if(active)setLoading(false);});
       return ()=>{active=false;};
-    },[client,mode,filter,statuses,hideReviewed,folder,search,page,refresh,sort,group,pageSize,showResults]);
-    useEffect(()=>{setSelected([]);setBulkConfirm(null);setBulkMessage("");},[mode,filter,statuses,hideReviewed,folder,search,group]);
+    },[client,mode,filter,statuses,hideReviewed,folder,search,page,refresh,sort,group,pageSize,showResults,stashStatus,fileKind,stashId,checkedFrom,checkedTo]);
+    useEffect(()=>{setSelected([]);setBulkConfirm(null);setBulkMessage("");},[mode,filter,statuses,hideReviewed,folder,search,group,stashStatus,fileKind,stashId,checkedFrom,checkedTo]);
     const selectRows=(rows,checked)=>{
       const usable=rows.filter(r=>r.reviewable&&r.key&&r.token);
       setSelected(old=>{
@@ -674,24 +697,20 @@
             h("small",null,num((state.checked??0)+(state.reused??0))+" processed. Continue without checking completed paths again; changes and new files require a normal scan.")),
           btn(submitting?"Submitting…":"Continue check",()=>backgroundControl("continue",scanMode),submitting))),
         live?.background?.phase==="failed"?h("p",{role:"alert",className:"mi-progress-error"},live.background.error):null,
-        h("p",{className:"mi-launch-intro"},"Configure and start a check here."),
         !maintenance?h("label",null,h("input",{type:"checkbox",checked:backgroundMode,onChange:e=>setBackgroundMode(e.target.checked)})," Run in background (leave Stash task queue free)"):null,
         !maintenance&&backgroundMode?h("small",null,"Stash index reflects a point-in-time scan; concurrent catalog changes may require a later index refresh. Automatic tagging is disabled in background mode."):null,
         h("div",{className:"mi-launch-grid"},
-          h("label",{className:"mi-launch-field"},"Check type",h("select",{className:"form-control",value:checkType,onChange:e=>setScanAction(e.target.value==="maintenance"?"reclassify_markers":e.target.value)},
-            h("option",{value:"full"},"Full — read and decode media"),
-            h("option",{value:"quick"},"Quick — read files only"),
+          h("label",{className:"mi-launch-field"},"Check type",h("select",{className:"form-control",value:scanAction==="fresh"||scanAction==="retry"?scanAction:checkType,onChange:e=>setScanAction(e.target.value==="maintenance"?"reclassify_markers":e.target.value)},
+            h("option",{value:"full"},"Incremental integrity check"),
+            h("option",{value:"retry"},"Recheck flagged and changed files"),
+            h("option",{value:"fresh"},"Full recheck — every file"),
+            h("option",{value:"quick"},"Quick readability check"),
             h("option",{value:"maintenance"},"Maintenance — markers and torrent placeholders"),
             h("option",{value:"resume_index_full"},"Full — resume index only"),
             h("option",{value:"resume_index_quick"},"Quick — resume index only"),
             h("option",{value:"restart_index_full"},"Full — restart index only"),
             h("option",{value:"restart_index_quick"},"Quick — restart index only")),
-            h("small",null,indexOnly?(scanAction.startsWith("resume")?"Resume a compatible saved index checkpoint; media results and filesystem inventory stay unchanged. Older checkpoints require a one-time index restart.":"Rebuild Stash index associations from the beginning using the saved scan roots and scope. No file enumeration or media decoding."):maintenance?"Reclassifies saved empty markers and qBittorrent placeholders without reading media.":fullAction?"Full: reads every byte and decodes supported media to find errors.":"Quick: reads every byte to find unreadable files; does not validate video or image content.")),
-          !maintenance?h("label",{className:"mi-launch-field"},"Previous results",h("select",{className:"form-control",value:reuse?"reuse":scanAction,disabled:!fullAction,onChange:e=>setScanAction(e.target.value==="reuse"?checkType:e.target.value)},
-            h("option",{value:"reuse"},"Reuse unchanged results"),
-            fullAction?h("option",{value:"fresh"},"Recheck every file (fresh)"):null,
-            fullAction?h("option",{value:"retry"},"Recheck flagged and changed files"):null),
-            h("small",null,scanAction==="fresh"?"Fresh: ignore cached results and check every file again.":scanAction==="retry"?"Retry: recheck flagged, new and changed files; reuse unchanged passing results.":"Reuse: check new, changed or unfinished files; keep compatible saved results.")):null,
+            h("small",null,indexOnly?(scanAction.startsWith("resume")?"Resume a compatible saved index checkpoint; media results and filesystem inventory stay unchanged. Older checkpoints require a one-time index restart.":"Rebuild Stash index associations from the beginning using the saved scan roots and scope. No file enumeration or media decoding."):maintenance?"Reclassifies saved markers without reading media.":scanAction==="fresh"?"Fresh: ignore cached results and check every file again.":scanAction==="retry"?"Recheck flagged, changed and new files; reuse unchanged passing results.":fullAction?"Decode new, modified and unfinished files; reuse unchanged results.":"Readability only — no media decoding.")),
           !maintenance?h("label",{className:"mi-launch-field"},"Stash cross-check",h("select",{className:"form-control",value:indexMode,onChange:e=> {setIndexMode(e.target.value);if(e.target.value==="none"&&reuse&&!maintenance)setScanAction(discovery==="saved"||discovery==="index"?"resume_"+checkType+"_index":checkType);}},
             Object.entries(indexNames).map(([value,title])=>h("option",{key:value,value},title))),
             h("small",null,indexMode==="archive"?"Archive-aware: one record per physical Stash file; excludes ZIP members and object-level tags/links.":indexMode==="none"?"Filesystem only: no Stash associations or indexed-only missing paths will be checked.":indexMode==="scenes"?"Scenes only: cross-check Stash scenes, not images.":"Full index: cross-check scene and image associations, including archived members.")):null),
@@ -741,16 +760,26 @@
         h("option",{value:"dvd"},"DVD structure review"),h("option",{value:"timestamp"},"Timestamp diagnostics"),h("option",{value:"all"},"All checked files"),
         h("option",{value:"unindexed"},"Unindexed videos / images"),
         h("option",{value:"IGNORED_MARKER"},"Ignored markers"),h("option",{value:"torrent"},"Torrent placeholders / downloads"))),
-      h("label",null,"Sort by",h("select",{className:"form-control",value:sort,onChange:e=>{setSort(e.target.value);setPage(1);}},
-        [["path","Path (A–Z)"],["path_desc","Path (Z–A)"],["severity","Severity"],["size","Largest first"],["checked","Recently checked"]].map(([value,title])=>h("option",{key:value,value},title)))),
+      h("label",null,"Stash index",h("select",{className:"form-control",value:stashStatus,onChange:e=>changeExtra(setStashStatus,e.target.value)},
+        [["any","Any status"],["found","Found"],["not_indexed","Not indexed"],["unknown","Unknown"],["missing","Missing file"]].map(([v,t])=>h("option",{key:v,value:v},t)))),
+      h("label",null,"File type",h("select",{className:"form-control",value:fileKind,onChange:e=>changeExtra(setFileKind,e.target.value)},
+        [["any","All types"],["video","Video"],["archive","Archive"],["image","Image"],["audio","Audio"],["other","Other"]].map(([v,t])=>h("option",{key:v,value:v},t)))),
       h("form",{className:"mi-search",onSubmit:applySearch},
         h("label",null,"Find path",h("input",{className:"form-control",value:draft,maxLength:256,placeholder:"Filename or folder",onChange:e=>setDraft(e.target.value)})),
         h("button",{type:"submit",className:"btn btn-secondary"},"Search"),
         (draft||search)?btn("Clear",()=>{setDraft("");setSearch("");setPage(1);}):null),
       h("label",{className:"mi-hide-reviewed"},h("input",{type:"checkbox",checked:filter==="review"||filter==="priority"||hideReviewed,disabled:filter==="review"||filter==="priority"||filter==="reviewed",onChange:e=>{setHideReviewed(e.target.checked);setPage(1);}}),"Hide reviewed"),
-      btn(loading?"Loading…":"Refresh results",()=>setRefresh(v=>v+1),loading));
+      btn(loading?"Loading…":"Refresh",()=>setRefresh(v=>v+1),loading),
+      btn("More filters"+(stashId||checkedFrom||checkedTo?" •":""),()=>setAdvancedFilters(v=>!v),false,{"aria-expanded":advancedFilters}),
+      extraFilters?btn("Clear filters",clearExtra):null,
+      advancedFilters?h("form",{className:"mi-more-filters",onSubmit:applyAdvanced},
+        h("label",null,"Stash ID",h("input",{className:"form-control",inputMode:"numeric",value:advancedDraft.id,placeholder:"Exact ID",maxLength:19,onChange:e=>updateAdvanced("id",e.target.value.replace(/[^0-9]/g,""))})),
+        h("label",null,"Checked from (UTC)",h("input",{className:"form-control",type:"date",value:advancedDraft.from,max:advancedDraft.to||undefined,onChange:e=>updateAdvanced("from",e.target.value)})),
+        h("label",null,"Checked to (UTC)",h("input",{className:"form-control",type:"date",value:advancedDraft.to,min:advancedDraft.from||undefined,onChange:e=>updateAdvanced("to",e.target.value)})),
+        h("button",{type:"submit",className:"btn btn-secondary"},"Apply")):null);
     let content=null;
-    if(loading&&!scan) content=h("p",{role:"status",className:"mi-message"},"Loading checkpoint…");
+    if(!showResults) content=null;
+    else if(loading&&!scan) content=h("p",{role:"status",className:"mi-message"},"Loading checkpoint…");
     else if(error) content=h("div",{role:"alert",className:"alert alert-danger"},error);
     else if(!scan) content=h("p",{className:"mi-message"},"No results yet. Run the selected integrity-check task in Stash.");
     else {
@@ -762,19 +791,21 @@
         filterTile("Reviewed",num(scan.reviewed),"reviewed"),filterTile("All flagged",num(scan.flagged),"flagged"),filterTile("Ignored markers",num(scan.counts?.IGNORED_MARKER),"IGNORED_MARKER"),
         filterTile("Torrent placeholders / downloads",num((scan.counts?.TORRENT_EMPTY??0)+(scan.counts?.TORRENT_PARTIAL??0)),"torrent"),
         filterTile(resultScope==="archive"?"Media without Stash file record":"Unindexed media",scan.unindexed_media==null?"Unknown":num(scan.unindexed_media),"unindexed","",indexedUnknown),
-        tile("Newly checked",num(scan.checked)),tile("Reused",num(scan.reused)));
-      const heading=h("div",{className:"mi-run"},
-        live?.scans?.[mode]?.background?h("div",{className:"mi-root"},"Background snapshot: Stash associations and completed files can change during the check or while paused. Refresh discovery to verify current coverage."):null,
+        null);
+      const heading=h("div",{className:"mi-run mi-results-checkpoint"},
         h("span",{className:"mi-status "+(scan.complete?"mi-good":"mi-neutral")},scan.complete?"Scan complete":"Incomplete — live or interrupted"),
-        h("span",null,"Started: "+new Date(scan.started).toLocaleString()),
-        h("span",null,"Index cross-check: "+(resultScope==="none"?"Skipped":scan.index_complete?"Complete":"Not complete")+" · "+indexNames[resultScope]),
-        h("span",null,"Walk errors: "+num(scan.walk_errors)),
-        h("span",null,"Skipped: "+num(scan.skipped)),
-        h("div",{className:"mi-root"},h("strong",null,"Roots: "),scan.roots.join("; ")),
-        scan.inventory_reused||scan.index_reused?h("div",{className:"mi-root"},h("strong",null,"Snapshot coverage: "),[
-          scan.inventory_reused?"cached filesystem inventory":null,scan.index_reused?"cached Stash index":null].filter(Boolean).join("; "),". New files or changed links may be absent."):null);
+        h("span",null,"Index: "+(resultScope==="none"?"Skipped":scan.index_complete?"Complete":"Incomplete")+" · "+indexNames[resultScope]),
+        scan.walk_errors?h("span",{className:"mi-progress-error"},num(scan.walk_errors)+" walk errors"):null,
+        h("details",{className:"mi-checkpoint-details"},
+          h("summary",null,"Checkpoint details"),
+          h("div",{className:"mi-checkpoint-info"},
+            h("span",null,"Started: "+new Date(scan.started).toLocaleString()),
+            h("span",null,"Skipped: "+num(scan.skipped)),
+            h("div",{className:"mi-root"},h("strong",null,"Roots: "),scan.roots.join("; ")),
+            scan.inventory_reused||scan.index_reused?h("div",{className:"mi-root"},"Saved "+[scan.inventory_reused?"filesystem inventory":null,scan.index_reused?"Stash index":null].filter(Boolean).join(" and ")+". New files or changed links may be absent."):null,
+            live?.scans?.[mode]?.background?h("div",{className:"mi-root"},"Background snapshot: refresh discovery to verify current coverage."):null)));
       const breakdown=h(React.Fragment,null,
-        h("div",{className:"mi-filter-caption"},h("small",null,"Result types · toggle one or more within the selected Show scope. Counts are scan totals."),
+        h("div",{className:"mi-filter-caption"},h("small",null,"Result types · select to filter"),
           statuses.length?btn("Clear result types ("+statuses.length+")",clearStatuses):null),
         h("div",{className:"mi-breakdown"},Object.entries(scan.counts).map(([key,count])=>
           h("button",{type:"button",className:"mi-count "+(statuses.includes(key)?"selected":""),key,"aria-pressed":statuses.includes(key),
@@ -814,21 +845,21 @@
       const eligible=data.rows.filter(r=>r.reviewable&&r.key&&r.token);
       const selectedKeys=new Set(selected.map(r=>r.key));
       const allPage=eligible.length>0&&eligible.every(r=>selectedKeys.has(r.key));
-      const filterBulk=(filter==="review"||filter==="reviewed")&&!group&&scan.run&&data.matching>0&&data.matching<=10000;
-      const bulk=h("div",{className:"mi-bulk"},
-        h("strong",null,num(selected.length)+" selected across pages"),
-        btn(allPage?"Deselect page":"Select page",()=>selectRows(eligible,!allPage),!eligible.length||mutating),
-        btn("Clear selection",()=>{setSelected([]);setBulkConfirm(null);},!selected.length||mutating),
-        btn("Mark selected reviewed",()=>setBulkConfirm({ack:true,all:false,count:selected.length}),!selected.length||mutating),
-        btn("Reopen selected",()=>setBulkConfirm({ack:false,all:false,count:selected.length}),!selected.length||mutating),
+      const filterBulk=(filter==="review"||filter==="reviewed")&&!group&&!extraFilters&&scan.run&&data.matching>0&&data.matching<=10000;
+      const bulk=(selected.length||filterBulk||bulkConfirm||bulkMessage)?h("div",{className:"mi-bulk"},
+        selected.length?h(React.Fragment,null,
+          h("strong",null,num(selected.length)+" selected"),
+          btn("Clear selection",()=>{setSelected([]);setBulkConfirm(null);},mutating),
+          btn("Mark selected reviewed",()=>setBulkConfirm({ack:true,all:false,count:selected.length}),mutating),
+          btn("Reopen selected",()=>setBulkConfirm({ack:false,all:false,count:selected.length}),mutating)):null,
         filterBulk?btn((filter==="review"?"Mark":"Reopen")+" all "+num(data.matching)+" matching"+(filter==="review"?" reviewed":""),()=>setBulkConfirm({ack:filter==="review",all:true,count:data.matching,run:scan.run}),mutating):null,
         bulkConfirm?h("div",{className:"mi-bulk-confirm",role:"status"},
           h("span",null,(bulkConfirm.ack?"Mark reviewed":"Reopen")+" "+num(bulkConfirm.count)+" "+(bulkConfirm.all?"matching":"selected")+" findings? No media files or tags will change."),
           btn("Confirm",()=>bulkApply(bulkConfirm.ack,bulkConfirm.all,bulkConfirm),mutating),btn("Cancel",()=>setBulkConfirm(null),mutating)):null,
-        bulkMessage?h("span",{role:"status"},bulkMessage):null);
+        bulkMessage?h("span",{role:"status"},bulkMessage):null):null;
       const table=data.rows.length?h("div",{className:"mi-table-wrap"},
         h("table",{className:"table table-striped mi-table"},
-          h("thead",null,h("tr",null,h("th",{scope:"col"},h("input",{type:"checkbox",checked:allPage,disabled:!eligible.length||mutating,"aria-label":"Select visible reviewable rows",onChange:e=>selectRows(eligible,e.target.checked)})),["File / path","Size","Result","Detail","Stash","Checked","Review"].map(title=>h("th",{key:title,scope:"col"},title)))),
+          h("thead",null,h("tr",null,h("th",{scope:"col"},h("input",{type:"checkbox",checked:allPage,disabled:!eligible.length||mutating,"aria-label":"Select visible reviewable rows",onChange:e=>selectRows(eligible,e.target.checked)})),sortable("File / path","path","path_desc"),sortable("Size","size","size_asc","descending"),sortable("Result","status","status_desc"),h("th",{scope:"col"},"Detail"),sortable("Stash","stash_id","stash_id_desc"),sortable("Checked","checked","checked_asc","descending"),h("th",{scope:"col"},"Review"))),
           h("tbody",null,data.rows.map(row=>h("tr",{key:row.key??row.path},
             h("td",null,row.reviewable?h("input",{type:"checkbox",checked:selectedKeys.has(row.key),disabled:mutating,"aria-label":"Select finding",onChange:e=>selectRows([row],e.target.checked)}):null),
             h("td",{className:"mi-path"},h("div",null,row.path),h("small",null,row.kind)),
@@ -855,10 +886,23 @@
       content=h(React.Fragment,null,heading,summary,breakdown,secondPanel,scan.run?h(FolderBrowser,{key:mode+":"+scan.run,client,mode,run:scan.run,selected:folder,onSelect:chooseFolder}):null,groupPanel,loading?h("p",{role:"status",className:"mi-message"},"Updating results…"):h(React.Fragment,null,bulk,paging("top"),table,paging("bottom")));
     }
     return h("section",{className:"mi-page"},
-      h("h2",null,"Media Integrity Checker"),
+      h("div",{className:"mi-page-header"},h("h2",null,"Media Integrity Checker"),
+        showResults&&scanRunning?h("div",{className:"mi-tab-live",role:"status"},
+          h("span",{className:"mi-status mi-good"},live?.background?.active?"Background check running":"Check running"),
+          livePercent!=null?h(React.Fragment,null,h("progress",{max:100,value:livePercent,"aria-label":"Active check progress"}),h("span",null,livePercent.toFixed(1)+"%")):null):null),
+      h("nav",{className:"mi-tabs","aria-label":"Integrity views"},
+        h("button",{type:"button",className:!showResults?"active":"","aria-pressed":!showResults,onClick:()=>setShowResults(false)},"Scan"),
+        h("button",{type:"button",className:showResults?"active":"","aria-pressed":showResults,onClick:()=>setShowResults(true)},"Results")),
       viewer?h(ReviewViewer,{key:viewer.row.key,row:viewer.row,mode:viewer.mode,client,mutating,onClose:()=>setViewer(null),onReview:async()=>{await toggleReview(viewer.row,viewer.mode);setViewer(null);}}):null,
-      launch,h(ProgressPanel,{snapshot:live,mode,error:liveError,onSwitch:switchMode,client}),h("div",{className:"mi-run"},!showResults?h("label",null,"View scan ",h("select",{className:"form-control",value:mode,onChange:changeMode},h("option",{value:"full"},"Full integrity check"),h("option",{value:"quick"},"Quick readability check"))):null,btn(showResults?"Hide results":"Load results",()=>setShowResults(v=>!v))),showResults?controls:null,showResults&&folder?h("div",{className:"mi-folder-active"},h("strong",null,"Folder: "),h("span",null,folder.path),btn("Clear folder filter",clearFolder)):null,actionError?h("div",{role:"alert",className:"alert alert-danger"},actionError):null,showResults?content:null,
-      h("p",{className:"mi-footnote"},"Latest checkpoint for each scan mode. Mark reviewed acknowledges a specific check; it does not repair media or change the recorded result. A new check can reopen a finding. Decoder errors need manual review; unindexed files and readable-only checks do not prove corruption."));
+      !showResults?h(React.Fragment,null,launch,
+        !currentMode?h("div",{className:"mi-scan-view"},h("label",null,"View progress ",h("select",{className:"form-control",value:progressMode,onChange:e=>setProgressMode(e.target.value)},
+          h("option",{value:"full"},"Integrity check"),h("option",{value:"quick"},"Readability check")))):null,
+        h(ProgressPanel,{snapshot:live,mode:scanMode,error:liveError,onSwitch:setProgressMode,client})):
+        h(React.Fragment,null,controls,folder?h("div",{className:"mi-folder-active"},h("strong",null,"Folder: "),h("span",null,folder.path),btn("Clear folder filter",clearFolder)):null,
+          actionError?h("div",{role:"alert",className:"mi-progress-error"},actionError):null,
+          submitMessage.includes("tolerant second pass")?h("p",{role:"status",className:"mi-footnote"},submitMessage):null,content,
+          h("p",{className:"mi-footnote"},"Review acknowledgements do not repair or alter files. Decoder errors require manual review.")));
+
   }
   api.register.route(route,Results);
   api.patch.before("MainNavBar.UtilityItems",props=>[{children:h(React.Fragment,null,props.children,
