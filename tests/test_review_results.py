@@ -65,6 +65,43 @@ class ReviewResults(unittest.TestCase):
         # An operation remains read-only, even with the actual scan lock held.
         self.assertEqual(db.execute("SELECT COUNT(*) FROM records").fetchone()[0],62)
 
+    def test_sort_and_combine_index_kind_id_and_date_filters(self):
+        store=plugin.Store(str(self.directory))
+        self.addCleanup(store.close)
+        db=store.db
+        db.execute("INSERT INTO runs VALUES(?,?,?,?,1,0,1,0,5,0)",
+                   ("full","run",json.dumps(["/data"]),"2026-12-30T20:20:00+00:00"))
+        records=[
+            (b"/data/a.mp4","video","DECODE_OK","2026-12-31T01:00:00+00:00",200),
+            (b"/data/b.jpg","image","DECODE_REVIEW","2026-12-30T01:00:00+00:00",50),
+            (b"/data/c.mp4","video","MISSING","2027-01-01T01:00:00+00:00",0),
+            (b"/data/d.mp4","video","DECODE_REVIEW","2027-01-01T02:00:00+00:00",100),
+            (b"/data/e.zip","archive","ARCHIVE_CRC_OK","2026-12-29T01:00:00+00:00",300),
+        ]
+        for path,kind,status,checked,size in records:
+            db.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?)",("full",path,"stamp",size,kind,status,"",checked,"run"))
+        for path,id_ in [(records[0][0],"42"),(records[2][0],"7"),(records[4][0],"11")]:
+            db.execute("INSERT INTO links VALUES(?,?,?,?,?)",("full","run",path,"file",id_))
+        db.commit()
+        def paths(**kw): return [r["path"] for r in self.review(filter="all",**kw)["rows"]]
+        self.assertEqual(paths(stash_status="found"),["/data/a.mp4","/data/e.zip"])
+        self.assertEqual(paths(stash_status="missing"),["/data/c.mp4"])
+        self.assertEqual(paths(stash_status="not_indexed"),["/data/b.jpg","/data/d.mp4"])
+        self.assertEqual(paths(stash_status="unknown"),[])
+        self.assertEqual(paths(stash_id="42",file_kind="video"),["/data/a.mp4"])
+        self.assertEqual(paths(stash_id="42",file_kind="image"),[])
+        self.assertEqual(paths(file_kind="video",checked_from="2027-01-01",checked_to="2027-01-01",sort="checked"),["/data/d.mp4","/data/c.mp4"])
+        self.assertEqual(paths(sort="checked_asc")[0],"/data/e.zip")
+        self.assertEqual(paths(sort="stash_id")[:3],["/data/c.mp4","/data/e.zip","/data/a.mp4"])
+        self.assertEqual(paths(sort="size_asc")[0],"/data/c.mp4")
+        self.assertRaises(ValueError,self.review,stash_id="42 OR 1=1")
+        self.assertRaises(ValueError,self.review,checked_from="2027-01-02",checked_to="2027-01-01")
+        db.execute("UPDATE runs SET index_complete=0 WHERE mode='full'")
+        db.commit()
+        self.assertEqual(paths(stash_status="not_indexed"),[])
+        self.assertEqual(paths(stash_status="unknown"),["/data/b.jpg","/data/d.mp4"])
+        self.assertEqual(paths(stash_status="found"),["/data/a.mp4","/data/e.zip"])
+
     def test_acknowledgement_and_dvd_groups(self):
         store=plugin.Store(str(self.directory))
         self.addCleanup(store.close)
