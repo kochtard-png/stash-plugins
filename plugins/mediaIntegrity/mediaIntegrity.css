@@ -162,3 +162,37 @@
 .mi-type-table .mi-type-progress{min-width:125px;width:19%;text-align:left}
 .mi-type-progress progress{width:calc(100% - 3.5rem);height:.6rem;accent-color:#67a997;vertical-align:middle;margin-right:.4rem}
 .mi-type-progress small{display:inline-block;text-align:right;min-width:3rem}
+
+/* Separate operational and review workspaces; use the available width without
+   duplicating scan telemetry or stretching a lone control across the page. */
+.mi-page{max-width:none}
+.mi-page-header{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap}
+.mi-page-header h2{margin:0;font-size:1.45rem}
+.mi-tabs{display:flex;gap:.35rem;border-bottom:1px solid rgba(150,160,170,.35);margin:.65rem 0 1rem}
+.mi-tabs button{background:none;color:inherit;border:0;border-bottom:3px solid transparent;padding:.55rem 1.25rem;margin-bottom:-1px;cursor:pointer;font-weight:600}
+.mi-tabs button.active{border-bottom-color:#75b5a7;color:inherit;background:rgba(117,181,167,.1)}
+.mi-tabs button:focus-visible,.mi-sort-heading:focus-visible{outline:2px solid #8cb8df;outline-offset:2px}
+.mi-tab-live{display:flex;align-items:center;gap:.55rem;font-size:.85rem;font-variant-numeric:tabular-nums}
+.mi-tab-live progress{width:110px;height:.6rem;accent-color:#67a997}
+.mi-scan-view{display:flex;justify-content:flex-end;margin:0 0 .4rem;font-size:.85rem}
+.mi-scan-view label{display:flex;align-items:center;gap:.4rem;margin:0}
+.mi-scan-view select{width:auto}
+.mi-controls{gap:.5rem .75rem;margin-bottom:.7rem}
+.mi-controls select{min-width:0;max-width:100%}
+.mi-controls .mi-search{min-width:min(220px,100%)}
+.mi-more-filters{flex-basis:100%;display:flex;gap:.65rem;flex-wrap:wrap;align-items:flex-end;padding:.55rem .65rem;background:rgba(145,160,180,.07);border-radius:.35rem}
+.mi-more-filters label{flex:1;min-width:135px;max-width:240px}
+.mi-sort-heading{display:inline-flex;gap:.25rem;align-items:center;color:inherit;font:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:left;white-space:nowrap}
+.mi-sort-heading span{opacity:.6}
+.mi-table th[aria-sort="ascending"] .mi-sort-heading span,.mi-table th[aria-sort="descending"] .mi-sort-heading span{opacity:1;color:#75b5a7}
+.mi-summary{grid-template-columns:repeat(auto-fit,minmax(min(125px,100%),1fr));gap:.45rem}
+.mi-summary .mi-tile{padding:.5rem .65rem;gap:.18rem}
+.mi-summary .mi-tile strong{font-size:1.15rem}
+.mi-breakdown{margin:.5rem 0 .8rem}
+@media(max-width:600px){.mi-page-header h2{font-size:1.2rem}.mi-controls>label{flex:1;min-width:120px}.mi-tab-live{flex-basis:100%}.mi-tabs button{flex:1}.mi-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+.mi-results-checkpoint{margin:.4rem 0 .65rem;gap:.6rem}
+.mi-checkpoint-details{font-size:.82rem;margin-left:auto}
+.mi-checkpoint-details summary{cursor:pointer}
+.mi-checkpoint-details[open]{flex-basis:100%;margin-left:0}
+.mi-checkpoint-info{display:flex;flex-wrap:wrap;gap:.35rem .85rem;padding:.45rem .6rem;margin-top:.35rem;background:rgba(145,160,180,.07);border-radius:.35rem}
