@@ -584,3 +584,42 @@ or focusing the path shows the complete path without resizing the card.
 The adaptive worker has a shorter card heading, with assignment details
 in its status tooltip. Idle cards remain compact. These are display-only
 changes: scan scheduling, stored results and validation behavior are unchanged.
+
+### Development: background integrity checks and exact continuation
+
+The Integrity page defaults to running full/quick checks in a detached process
+inside the existing Stash container. Uncheck **Run in background** to use the
+original Stash task queue. Maintenance, index-only and second-pass tasks still
+use the native queue. Background execution does not require a separate
+container; it needs Linux and Python with pidfd support for safe Pause/Stop.
+The short plugin operation transfers the exclusive scan lock to the runner.
+The configured Stash API key, if available, is passed through stdin, not written
+to a file. The runner's private status and latest log live in
+`<config>/media-integrity/background.json` and `background.log`.
+
+**Pause check** and **Stop check** both release processing resources and keep
+committed file results; the current unfinished assignments restart from the
+beginning of those files. Pause labels the checkpoint as paused; Stop labels
+it interrupted. Neither generates CSVs on interruption. Use the existing export
+task if a partial CSV is needed. The review table is loaded explicitly via
+**Load results**; progress and continuation do not require review calculations.
+
+**Continue check** keeps the original scan ID and inventory; SQL selects only
+paths without committed results for that run. It preserves acknowledgements,
+counts and timestamps of finished files rather than stat'ing each saved path.
+Only the latest unfinished scan with a fully prepared separate physical
+inventory and consistent checkpoint can use this mode. It also works with
+compatible stopped 0.1.25 checkpoints. If interrupted during enumeration,
+use regular resume. New checkpoints reject changes to validation configuration.
+Old checkpoints did not store every configuration setting, so use ordinary
+resume if these settings changed. Continue is not a rescan: new, removed or
+changed previously completed files are not detected until regular discovery and
+signature checking. A normal scan remains recommended periodically.
+
+A compatible unfinished Stash index checkpoint resumes in parallel; a changed
+count or boundary fails the index safely, without stopping physical checks.
+Concurrent Stash catalog changes can invalidate pagination and same-count
+changes cannot be fully detected. Index associations are a snapshot, not a
+transactionally consistent live view. Refresh the index after catalog changes;
+automatic tagging is disabled for background and exact continuation runs.
+Container stops interrupt the runner; no automatic restart is scheduled.
