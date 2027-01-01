@@ -623,3 +623,29 @@ changes cannot be fully detected. Index associations are a snapshot, not a
 transactionally consistent live view. Refresh the index after catalog changes;
 automatic tagging is disabled for background and exact continuation runs.
 Container stops interrupt the runner; no automatic restart is scheduled.
+
+### Development: scan and results workspaces
+
+The Scan tab manages check settings, progress and workers. The Results tab is
+loaded only when opened, with its mode, filters, sort and page kept when switching
+tabs. A running check remains visible in the Results header without repeating
+the per-worker progress. Incremental, retry and fresh checks are selected in one
+check-type control; advanced discovery remains separate.
+
+Results support clickable path, size, result, Stash ID and last-checked headings.
+The Stash index filter distinguishes found, confirmed not indexed, unknown
+(incomplete or skipped index), and indexed missing paths. File type is a
+separate combinable filter. More filters accepts exact Stash ID and an inclusive
+UTC last-checked date range; ID searches match the displayed association type
+(file, scene or image). Filtering and sorting happen before SQLite pagination.
+Whole-filter bulk acknowledgements are deliberately unavailable when these
+additional filters are selected; selected individual findings can still be
+acknowledged safely.
+
+This UI stage does not change the existing result membership or delete records.
+Full and quick results currently still have independent latest-run views.
+A subsequent catalogue migration should preserve previous results across runs
+and cross-check types, keep newer file signatures separate from prior decode
+outcomes, and confirm disappearance only after successful discovery/index
+coverage for the relevant roots. No deletion retention policy is implemented
+in this stage.
