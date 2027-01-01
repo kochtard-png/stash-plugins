@@ -2078,7 +2078,13 @@ SORTS = {
                "WHEN 'ARCHIVE_REVIEW' THEN 3 WHEN 'CHANGED' THEN 4 "
                "WHEN 'DECODE_TIMEOUT' THEN 4 WHEN 'UNSUPPORTED_MEDIA' THEN 4 ELSE 5 END, r.path ASC",
     "size":"r.size DESC,r.path ASC",
+    "size_asc":"r.size ASC,r.path ASC",
     "checked":"r.checked DESC,r.path ASC",
+    "checked_asc":"r.checked ASC,r.path ASC",
+    "status":"r.status ASC,r.path ASC",
+    "status_desc":"r.status DESC,r.path ASC",
+    "stash_id":"COALESCE((SELECT MIN(CAST(l.object_id AS INTEGER)) FROM links l WHERE l.mode=r.mode AND l.run=r.seen AND l.path=r.path),9223372036854775807),r.path ASC",
+    "stash_id_desc":"COALESCE((SELECT MAX(CAST(l.object_id AS INTEGER)) FROM links l WHERE l.mode=r.mode AND l.run=r.seen AND l.path=r.path),-1) DESC,r.path ASC",
 }
 
 def dvd_group(raw):
@@ -2414,6 +2420,24 @@ def review_results(directory, args):
     sort=args.get("sort","path")
     group=args.get("group","")
     folder=args.get("folder","")
+    stash_status=args.get("stash_status","any")
+    stash_id=args.get("stash_id","")
+    file_kind=args.get("file_kind","any")
+    checked_from=args.get("checked_from","")
+    checked_to=args.get("checked_to","")
+    if not isinstance(stash_status,str) or stash_status not in ("any","found","not_indexed","unknown","missing"):
+        raise ValueError("Invalid Stash index status")
+    if not isinstance(stash_id,str) or (stash_id and not re.fullmatch(r"[0-9]{1,19}",stash_id)):
+        raise ValueError("Stash ID must be numeric")
+    if not isinstance(file_kind,str) or file_kind not in ("any",*FILE_KINDS):
+        raise ValueError("Invalid file type")
+    def check_date(value):
+        if not isinstance(value,str) or (value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}",value)):
+            raise ValueError("Last checked dates must be YYYY-MM-DD")
+        if value: return dt.date.fromisoformat(value)
+    date_from,date_to=check_date(checked_from),check_date(checked_to)
+    if date_from and date_to and date_from>date_to:
+        raise ValueError("Last checked start date must not follow end date")
     if mode not in ("full","quick"):
         raise ValueError("Invalid review mode")
     if not isinstance(selection,str) or selection not in GOOD | FLAG | {"all","review","flagged","reviewed","unindexed","dvd","timestamp","priority","tolerant_complete","tolerant_failed","tolerant_inconclusive","tolerant_pending","torrent"}:
@@ -2523,6 +2547,26 @@ def review_results(directory, args):
         if search:
             where+=" AND instr(lower(CAST(r.path AS TEXT)),lower(?))>0"
             params.append(search)
+        if stash_status=="found":
+            where+=" AND "+linked+" AND r.status!='MISSING'"
+        elif stash_status=="missing":
+            where+=" AND "+linked+" AND r.status='MISSING'"
+        elif stash_status=="not_indexed":
+            where+=" AND "+("NOT "+linked if index_coverage else "0")
+        elif stash_status=="unknown":
+            where+=" AND "+("0" if index_coverage else "NOT "+linked)
+        if stash_id:
+            where+=" AND EXISTS(SELECT 1 FROM links l WHERE l.mode=r.mode AND l.run=r.seen AND l.path=r.path AND l.object_id=?)"
+            params.append(stash_id)
+        if file_kind!="any":
+            where+=" AND r.kind=?"
+            params.append(file_kind)
+        if date_from:
+            where+=" AND r.checked>=?"
+            params.append(date_from.isoformat())
+        if date_to:
+            where+=" AND substr(r.checked,1,10)<=?"
+            params.append(date_to.isoformat())
         matching=db.execute("SELECT COUNT(*) FROM records r WHERE "+where,params).fetchone()[0]
         page=min(page,max(1,(matching+limit-1)//limit))
         rows=[]
