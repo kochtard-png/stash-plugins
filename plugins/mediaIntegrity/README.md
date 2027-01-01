@@ -98,7 +98,7 @@ refreshed by default. Advanced discovery options allow reusing the filesystem
 inventory, the Stash index, or both when a compatible snapshot exists.
 The decoder and cross-check choices are independent. The submission summary
 shows the exact settings before queueing; progress shows the recorded settings
-for the run itself. The launcher disables new submissions while it detects an
+for the run itself. The launcher hides the new-check form and retains the status lines while it detects an
 active integrity scan. Stash Settings task shortcuts remain CPU-only.
 
 ## Decoder tuning and throughput (v0.1.13)
