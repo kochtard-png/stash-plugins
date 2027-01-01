@@ -676,13 +676,14 @@ def index_absence_known(scope,complete,kind):
 
 
 class Store:
-    def __init__(self, directory):
+    def __init__(self, directory, inherited_lock=None):
         os.makedirs(directory, mode=0o700, exist_ok=True)
         self.directory = directory
-        self.lock = open(os.path.join(directory,"scan.lock"),"a")
+        self.lock = os.fdopen(inherited_lock,"a") if inherited_lock is not None else open(os.path.join(directory,"scan.lock"),"a")
         try:
             fcntl.flock(self.lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
+            self.lock.close()
             raise RuntimeError("Another integrity task is running") from None
         self.db = sqlite3.connect(os.path.join(directory,"integrity.sqlite3"))
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -905,7 +906,7 @@ def scan_lock_held(directory,mode,lock_type="progress"):
 def scan_progress_results(directory):
     """Poll both scan modes using a bounded O(1) checkpoint query."""
     path=Path(directory)/"integrity.sqlite3"
-    result={"scans":{},"server_time":time.time()}
+    result={"scans":{},"server_time":time.time(),"background":background_status(directory)}
     if not path.is_file():
         return result
     db=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=5)
@@ -923,13 +924,16 @@ def scan_progress_results(directory):
                                             active=None,checked=checked,reused=reused,started=started)
                 continue
             state=json.loads(row[0])
-            active=scan_lock_held(directory,mode) and state["phase"] not in ("done","incomplete","interrupted")
-            if not active and state["phase"] not in ("done","incomplete","interrupted"):
+            active=scan_lock_held(directory,mode) and state["phase"] not in ("done","incomplete","interrupted","paused")
+            if not active and state["phase"] not in ("done","incomplete","interrupted","paused"):
                 state["last_phase"]=state["phase"]
                 state["phase"]="interrupted"
             state.update(run=run,active=active,complete=bool(complete))
+            latest=db.execute("SELECT mode FROM runs ORDER BY CAST(run AS INTEGER) DESC LIMIT 1").fetchone()
+            cache=db.execute("SELECT physical_at,legacy FROM inventory_cache WHERE mode=?",(mode,)).fetchone() if db.execute("SELECT 1 FROM sqlite_master WHERE name='inventory_cache'").fetchone() else None
+            state["can_continue"]=bool(not active and not complete and state.get("action") in {"full","quick","retry","fresh",*RESUME_ACTIONS} and latest and latest[0]==mode and cache and cache[0] and not cache[1] and state.get("check_started") and state.get("total") is not None and state.get("file_types"))
             end=result["server_time"] if active else (state.get("finished") or state["updated"])
-            state["elapsed"]=max(0,end-state["started"])
+            state["elapsed"]=max(0,end-state["started"]-state.get("paused_total",0))
             processed=state["checked"]+state["reused"]
             remaining=None if state["total"] is None else max(0,state["total"]-processed)
             state["remaining"]=remaining
@@ -1298,10 +1302,10 @@ def index_only(store,api,mode,restart=False):
         db.commit()
         return {**store.export(mode),"indexed_pending_media":pending}
 
-def start_index_worker(store,api,mode,run,roots,index_mode="full"):
+def start_index_worker(store,api,mode,run,roots,index_mode="full",resume=False):
     # Separate process: the decoder launcher uses Linux preexec_fn and must
     # remain single-threaded. Credentials travel only over a private stdin pipe.
-    payload=dict(directory=store.directory,connection=api.connection,mode=mode,run=run,roots=roots,index_mode=index_mode)
+    payload=dict(directory=store.directory,connection=api.connection,mode=mode,run=run,roots=roots,index_mode=index_mode,resume=resume)
     proc=subprocess.Popen([sys.executable,os.path.abspath(__file__),"--index-worker"],
                           stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,
                           preexec_fn=child_guard if LIBC else None)
@@ -1328,7 +1332,7 @@ def index_worker_main(payload):
         db.execute("PRAGMA synchronous=FULL")
         with open(os.path.join(payload["directory"],payload["mode"]+"-index.lock"),"a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            return index_phase(db,Stash(payload["connection"]),payload["mode"],payload["run"],payload["roots"],payload.get("index_mode","full"))
+            return index_phase(db,Stash(payload["connection"]),payload["mode"],payload["run"],payload["roots"],payload.get("index_mode","full"),resume=payload.get("resume",False))
     finally:
         db.close()
 
@@ -1352,7 +1356,29 @@ def inventory_batches(db,mode,run,remaining_only=False,batch_size=500,lane=None)
         yield from batch
 
 
-def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=None,gpus=(),devices=None,patterns=None,requested=None,index_mode="full",cpu_video=False,archive_worker=False):
+class PauseRequested(KeyboardInterrupt):
+    pass
+
+
+def continuation_checkpoint(store,mode,roots):
+    db=store.db
+    row=db.execute("SELECT mode,run,roots,completed FROM runs ORDER BY CAST(run AS INTEGER) DESC LIMIT 1").fetchone()
+    if not row or row[0]!=mode or row[3] or json.loads(row[2])!=roots:
+        raise ValueError("Only the latest unfinished scan with the same roots can continue; use normal resume otherwise")
+    saved=db.execute("SELECT state FROM scan_progress WHERE mode=? AND run=?",(mode,row[1])).fetchone()
+    state=json.loads(saved[0]) if saved else {}
+    cache=db.execute("SELECT roots,physical_at,legacy FROM inventory_cache WHERE mode=?",(mode,)).fetchone()
+    if not cache or not cache[1] or cache[2] or json.loads(cache[0])!=roots or not state.get("check_started") or state.get("total") is None or not state.get("file_types"):
+        raise ValueError("Inventory was not fully prepared; use normal resume")
+    if state.get("action") not in {"full","quick","retry","fresh",*RESUME_ACTIONS}:
+        raise ValueError("Saved scan settings unavailable; use normal resume")
+    checked,reused=db.execute("SELECT checked,reused FROM runs WHERE mode=?",(mode,)).fetchone()
+    if state.get("checked")!=checked or state.get("reused")!=reused:
+        raise ValueError("Saved progress counters are inconsistent; use normal resume to preserve accurate totals")
+    return state
+
+
+def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=None,gpus=(),devices=None,patterns=None,requested=None,index_mode="full",cpu_video=False,archive_worker=False,continuing=False,background=False):
     mode,skip_files,skip_index=RESUME_ACTIONS.get(action,("quick" if action=="quick" else "full",False,False))
     if index_mode not in INDEX_MODES: raise ValueError("Invalid Stash cross-check mode")
     if index_mode=="none": skip_index=False
@@ -1361,22 +1387,41 @@ def scan(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,parallel=None,gpu
     # Separate from the global task lock, so export/tag tasks cannot look like scans.
     with open(os.path.join(store.directory,mode+"-progress.lock"),"a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        return scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files,skip_index,parallel,gpus,devices,patterns,requested,index_mode,cpu_video,archive_worker)
+        return scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files,skip_index,parallel,gpus,devices,patterns,requested,index_mode,cpu_video,archive_worker,continuing,background)
 
 
-def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files=False,skip_index=False,parallel=False,gpus=(),devices=None,patterns=None,requested=None,index_mode="full",cpu_video=False,archive_worker=False):
+def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mode,skip_files=False,skip_index=False,parallel=False,gpus=(),devices=None,patterns=None,requested=None,index_mode="full",cpu_video=False,archive_worker=False,continuing=False,background=False):
     db=store.db
     patterns=marker_patterns() if patterns is None else patterns
-    if skip_files or skip_index:
-        prepare_resume(store,roots,mode,skip_files,skip_index,index_mode)
-    run=str(time.time_ns())
-    if skip_index:
-        # Preserve completed index associations under the new result run atomically.
-        db.execute("UPDATE links SET run=? WHERE mode=?",(run,mode))
-    # Mark incomplete before doing any work; users may stop a raw task at any instant.
-    db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?,0,0,0,0,0,0)",
-               (mode,run,json.dumps(roots),now()))
-    telemetry=ScanProgress(db,mode,run)
+    previous=None
+    config={"version":VERSION,"threads":threads,"timeout":timeout,"patterns":sorted(patterns),"devices":devices or {},"ffprobe":ffprobe,"ffmpeg":ffmpeg}
+    if continuing:
+        previous=continuation_checkpoint(store,mode,roots)
+        if previous.get("validation_config") and previous["validation_config"]!=config:
+            raise ValueError("Validation settings changed; use normal resume to revalidate previous results")
+        action=previous["action"]
+        index_mode=previous.get("index_mode","full")
+        skip_files=True
+        skip_index=True
+        run=store.run_id(mode)
+        # Resume a compatible unfinished index in parallel. A changed index
+        # fails its existing count / boundary checks; media continues regardless.
+        index_row=db.execute("SELECT state FROM index_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
+        idx=json.loads(index_row[0]) if index_row else {}
+        index_complete=db.execute("SELECT index_complete FROM runs WHERE mode=?",(mode,)).fetchone()[0]
+        parallel=bool(isinstance(api,Stash) and index_mode!="none" and not index_complete and idx.get("checkpoint_version")==INDEX_CHECKPOINT_VERSION and idx.get("roots")==roots and idx.get("scope")==index_mode)
+        telemetry=ScanProgress(db,mode,run)
+        telemetry.state=previous
+        telemetry.state["paused_total"]=previous.get("paused_total",0)+max(0,time.time()-(previous.get("finished") or previous["updated"]))
+    else:
+        if skip_files or skip_index:
+            prepare_resume(store,roots,mode,skip_files,skip_index,index_mode)
+        run=str(time.time_ns())
+        if skip_index:
+            db.execute("UPDATE links SET run=? WHERE mode=?",(run,mode))
+        db.execute("INSERT OR REPLACE INTO runs VALUES(?,?,?,?,0,0,0,0,0,0)",
+                   (mode,run,json.dumps(roots),now()))
+        telemetry=ScanProgress(db,mode,run)
     # CPU-only keeps its original single sequential media pass. When CPU is
     # also selected with an available GPU, give it a dedicated video slot.
     archive_worker=bool(archive_worker and mode=="full")
@@ -1384,9 +1429,9 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
     requested_gpus=tuple(gpus if requested is None else requested)
     video_requested=(("cpu",) if cpu_video or not requested_gpus else ())+requested_gpus if mode=="full" else ()
     video_workers=tuple("cpu" if slot=="cpu_video" else slot for slot in video_slots) or (("cpu",) if mode=="full" else ())
-    telemetry.update(inventory_reused=skip_files,index_reused=skip_index,parallel_index=parallel,index_mode=index_mode,action=action,roots=roots,
+    telemetry.update(inventory_reused=skip_files,index_reused=previous.get("index_reused",False) if previous else skip_index,parallel_index=parallel,index_mode=index_mode,action=action,roots=roots,background=background,continued=continuing,finished=None,validation_config=config,
                      gpu_mode=list(gpus),gpu_requested=list(requested_gpus),gpu_active={},cpu_video_active=None,
-                     video_requested=list(video_requested),video_workers=list(video_workers),archive_worker=archive_worker,archive_active=None,decoder_counts={},
+                     video_requested=list(video_requested),video_workers=list(video_workers),archive_worker=archive_worker,archive_active=None,decoder_counts=previous.get("decoder_counts",{}) if previous else {},
                      intel_backend=(devices or {}).get("intel_backend","vaapi"),resident=bool((devices or {}).get("resident")))
     db.commit()
     log("Scan roots: " + "; ".join(roots))
@@ -1394,31 +1439,47 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
     worker=None
     pending={}
     try:
-        skipped,errors,index_complete=inventory(store,roots,api,mode,run,telemetry,skip_files,skip_index,parallel,index_mode)
-        if parallel:
-            # Ensure SQLite waits briefly for bounded index batch commits.
-            db.execute("PRAGMA busy_timeout=30000")
-        db.execute("UPDATE runs SET walk_errors=?,index_complete=?,skipped=? WHERE mode=?",
-                   (errors,int(index_complete),skipped,mode));db.commit()
-        with open(os.path.join(store.directory,mode+"-walk-errors.csv.tmp"),"w",encoding="utf-8",newline="") as f:
-            writer=csv.writer(f);writer.writerow(["path","error"]);writer.writerows(db.execute("SELECT path,error FROM walk_errors"))
-        os.replace(os.path.join(store.directory,mode+"-walk-errors.csv.tmp"),os.path.join(store.directory,mode+"-walk-errors.csv"))
-        total=db.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
-        log(f"Inventory ready: {total:,} files; {errors} walk errors")
-        telemetry.begin_checks(total)
-        db.commit()
+        if continuing:
+            skipped,errors,index_complete=db.execute("SELECT skipped,walk_errors,index_complete FROM runs WHERE mode=?",(mode,)).fetchone()
+            # The original inventory is still owned by this run; include any
+            # index paths discovered before interruption without re-enumeration.
+            if index_mode!="none":
+                merge_index_inventory(db,mode,telemetry)
+            total=db.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+            telemetry.check_clock=time.monotonic()-float(previous.get("check_elapsed",0))
+            telemetry.update(phase="checking",total=total,discovered=total,check_elapsed_at=time.time(),
+                             current=None,current_size=None,cpu_active=None, gpu_active={},cpu_video_active=None,archive_active=None)
+            db.commit()
+            log("Continuing original checkpoint; completed files are not stat'ed or decoded again")
+        else:
+            skipped,errors,index_complete=inventory(store,roots,api,mode,run,telemetry,skip_files,skip_index,parallel,index_mode)
+            if parallel:
+                # Ensure SQLite waits briefly for bounded index batch commits.
+                db.execute("PRAGMA busy_timeout=30000")
+            db.execute("UPDATE runs SET walk_errors=?,index_complete=?,skipped=? WHERE mode=?",
+                       (errors,int(index_complete),skipped,mode));db.commit()
+            with open(os.path.join(store.directory,mode+"-walk-errors.csv.tmp"),"w",encoding="utf-8",newline="") as f:
+                writer=csv.writer(f);writer.writerow(["path","error"]);writer.writerows(db.execute("SELECT path,error FROM walk_errors"))
+            os.replace(os.path.join(store.directory,mode+"-walk-errors.csv.tmp"),os.path.join(store.directory,mode+"-walk-errors.csv"))
+            total=db.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+            log(f"Inventory ready: {total:,} files; {errors} walk errors")
+            telemetry.begin_checks(total)
+            db.commit()
         if parallel:
             try:
-                worker=start_index_worker(store,api,mode,run,roots,index_mode)
+                worker=start_index_worker(store,api,mode,run,roots,index_mode,resume=True) if continuing else start_index_worker(store,api,mode,run,roots,index_mode)
                 log("Stash index cross-check running in parallel with media checks")
             except Exception as exc:
                 log("Could not start index worker; continuing filesystem checks: "+clean(exc),"w")
-        checked=reused=flagged=checked_bytes=reused_bytes=0
+        checked,reused,flagged,checked_bytes,reused_bytes=(tuple(previous.get(k,0) for k in ("checked","reused","flagged","checked_bytes","reused_bytes")) if previous else (0,0,0,0,0))
         last=0
         resolved_roots=[(root,os.path.realpath(root)) for root in roots]
         progress_floor=0.05
-        counts=collections.Counter()
+        counts=collections.Counter(previous.get("decoder_counts",{}) if previous else {})
         worker_stats={slot:dict(bytes=0,files=0,samples=[]) for slot in ("cpu",*video_slots,*(("archive",) if archive_worker else ()))}
+        if previous:
+            for slot,statdata in previous.get("worker_stats",{}).items():
+                worker_stats[slot]=dict(bytes=statdata["bytes"],files=statdata["files"],samples=[])
         telemetry.update(worker_stats=worker_stats)
         db.commit()
         def record_work(slot,st,started=None,job=None):
@@ -1646,7 +1707,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
                 else:
                     check_inline(job)
             while pending: await_worker()
-        check_files()
+        check_files(remaining_only=continuing)
         if parallel:
             progress_floor=0.90 if total else 0.05
             if worker is not None and worker.poll() is None:
@@ -1683,7 +1744,7 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
         result=store.export(mode)
         telemetry.update(phase="done" if complete else "incomplete",finished=time.time())
         db.commit()
-    except BaseException:
+    except BaseException as exc:
         # Keep partial checkpoints and distinguish stopped scans from live work.
         db.rollback()
         for proc,*_ in pending.values():
@@ -1694,13 +1755,13 @@ def scan_with_progress(store,roots,api,action,ffprobe,ffmpeg,threads,timeout,mod
         pending.clear()
         saved_progress=db.execute("SELECT state FROM scan_progress WHERE mode=? AND run=?",(mode,run)).fetchone()
         if saved_progress:
-            saved=json.loads(saved_progress[0])
-            if saved.get("file_types") is not None: telemetry.state["file_types"]=saved["file_types"]
-        if "publish" in locals(): publish()
+            telemetry.state=json.loads(saved_progress[0])
         stop_index_worker(worker)
-        telemetry.update(phase="interrupted",finished=time.time())
+        telemetry.update(phase="paused" if isinstance(exc,PauseRequested) else "interrupted",finished=time.time(),
+                         current=None,current_size=None,cpu_active=None,gpu_active={},cpu_video_active=None,archive_active=None)
         db.commit()
-        store.export(mode)
+        # CSV exports are deliberately deferred on interruption. SQLite is
+        # authoritative and all committed file results remain available.
         raise
     return result
 
@@ -2538,16 +2599,138 @@ def media_worker(payload):
     return inspect(path,st,kind,mode,ffprobe,ffmpeg,threads,timeout,gpu,devices,patterns,reporter)
 
 
-def main(payload):
+# The launcher holds the same global flock as a native integrity task.
+# Transfer the locked open-file description to the detached child; no PID
+# file is ever used as the exclusive ownership primitive.
+BACKGROUND_ACTIONS={"full","quick","retry","fresh",*RESUME_ACTIONS,"continue_full","continue_quick"}
+
+
+def background_path(directory):
+    return os.path.join(directory,"background.json")
+
+
+def write_background(directory,state):
+    fd,path=tempfile.mkstemp(prefix=".background-",dir=directory)
+    try:
+        with os.fdopen(fd,"w") as f:
+            json.dump(state,f)
+        os.replace(path,background_path(directory))
+    finally:
+        if os.path.exists(path): os.unlink(path)
+
+
+def proc_identity(pid):
+    try:
+        fields=Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")",1)[1].split()
+        if fields[0]=="Z": return None
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()+":"+fields[19]
+    except (OSError,ValueError,IndexError,TypeError):
+        return None
+
+
+def background_status(directory):
+    try:
+        with open(background_path(directory)) as f: state=json.load(f)
+    except (OSError,ValueError): return {}
+    # PID reuse cannot turn a stale record into a live runner.
+    identity=state.get("identity")
+    active=bool(identity and identity==proc_identity(state.get("pid",0)) and state.get("phase") in ("running","starting"))
+    return {**state,"active":active,"phase":"interrupted" if not active and state.get("phase") in ("running","starting") else state.get("phase")}
+
+
+def launch_background(payload,directory):
+    args=dict(payload.get("args") or {})
+    action=args.get("scan_action")
+    if action not in BACKGROUND_ACTIONS: raise ValueError("Unsupported background check")
+    args["action"]=action
+    args.pop("scan_action",None)
+    # Fetch the configured key while the current interactive session is valid.
+    # Only the process stdin carries credentials; no file or argv stores them.
+    api=Stash(payload["server_connection"]).index_client()
+    conn=api.connection
+    os.makedirs(directory,mode=0o700,exist_ok=True)
+    with open(os.path.join(directory,"scan.lock"),"a") as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: raise RuntimeError("Another integrity task is running") from None
+        # Validate the continuation before spawning so an incompatible
+        # checkpoint is rejected synchronously, without changing results.
+        if action.startswith("continue_"):
+            mode=action.rsplit("_",1)[1]
+            db=sqlite3.connect(os.path.join(directory,"integrity.sqlite3"))
+            try:
+                row=db.execute("SELECT roots FROM runs WHERE mode=?",(mode,)).fetchone()
+                if not row: raise ValueError("No saved scan to continue")
+                roots=normalize_roots(json.loads(row[0]),directory)
+                holder=type("Checkpoint",(),{"db":db})()
+                continuation_checkpoint(holder,mode,roots)
+            finally: db.close()
+        fd=lock.fileno()
+        log_path=os.path.join(directory,"background.log")
+        # One bounded-by-run log, private to Stash, never a credential store.
+        with open(log_path,"w") as log_file:
+            proc=subprocess.Popen([sys.executable,os.path.abspath(__file__),"--background",str(fd)],
+                stdin=subprocess.PIPE,stdout=log_file,stderr=log_file,start_new_session=True,pass_fds=(fd,))
+        try:
+            state=dict(pid=proc.pid,identity=proc_identity(proc.pid),phase="starting",action=action,started=time.time())
+            write_background(directory,state)
+            proc.stdin.write(json.dumps({"args":args,"server_connection":conn}).encode())
+            proc.stdin.close()
+        except BaseException:
+            proc.terminate();proc.wait()
+            raise
+        return {"background":True,"action":action,"pid":proc.pid}
+
+
+def control_background(directory,action):
+    state=background_status(directory)
+    if not state.get("active") or state.get("phase")!="running": raise ValueError("No controllable background check is running")
+    if not hasattr(os,"pidfd_open") or not hasattr(signal,"pidfd_send_signal"):
+        raise RuntimeError("Safe background signalling requires Linux pidfd support")
+    fd=os.pidfd_open(state["pid"])
+    try:
+        if proc_identity(state["pid"])!=state["identity"]:
+            raise ValueError("Background process has already exited")
+        signal.pidfd_send_signal(fd,signal.SIGUSR1 if action=="pause_background" else signal.SIGTERM)
+    finally: os.close(fd)
+    return {"requested":action,"pid":state["pid"]}
+
+
+def background_main(payload,fd):
+    directory=os.path.join(payload["server_connection"].get("Dir") or "/config","media-integrity")
+    state=background_status(directory)
+    state.pop("active",None)
+    state["phase"]="running"
+    write_background(directory,state)
+    try:
+        main(payload,inherited_lock=os.dup(fd),background=True)
+        state.update(phase="finished")
+    except PauseRequested:
+        state.update(phase="paused")
+    except KeyboardInterrupt:
+        state.update(phase="interrupted")
+    except Exception as exc:
+        state.update(phase="failed",error=clean(exc))
+        log("Background check failed: "+clean(exc),"e")
+    finally:
+        state["finished"]=time.time()
+        write_background(directory,state)
+        os.close(fd)
+
+
+def main(payload,inherited_lock=None,background=False):
     args=payload.get("args") or {}
     action=args.get("action","full")
-    if action not in {"full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review","review_media","folders","archive_findings","resume_index_full","resume_index_quick","restart_index_full","restart_index_quick","file_types"} | set(RESUME_ACTIONS):
+    if action not in {"start_background","pause_background","stop_background","continue_full","continue_quick","full","quick","retry","fresh","tags","export","review","set_review","set_reviews","set_matching_reviews","progress","reclassify_markers","tolerant_review","review_media","folders","archive_findings","resume_index_full","resume_index_quick","restart_index_full","restart_index_quick","file_types"} | set(RESUME_ACTIONS):
         raise ValueError("Unknown task action")
     conn=payload["server_connection"]
     config_dir=conn.get("Dir") or "/config"
     state_dir=os.path.join(config_dir,"media-integrity")
     if not os.path.isabs(state_dir):
         raise ValueError("Stash configuration directory must be absolute")
+    if action=="start_background":
+        return launch_background(payload,state_dir)
+    if action in ("pause_background","stop_background"):
+        return control_background(state_dir,action)
     if action=="progress":
         return scan_progress_results(state_dir)
     if action=="file_types":
@@ -2570,8 +2753,19 @@ def main(payload):
     general,settings=api.config()
     if action=="review_media":
         return review_media(state_dir,args,settings)
-    store=Store(state_dir)
+    store=Store(state_dir,inherited_lock=inherited_lock)
     try:
+        continuing=action in ("continue_full","continue_quick")
+        if continuing:
+            mode=action.rsplit("_",1)[1]
+            row=store.db.execute("SELECT roots FROM runs WHERE mode=?",(mode,)).fetchone()
+            if not row: raise ValueError("No saved scan to continue")
+            saved_roots=normalize_roots(json.loads(row[0]),state_dir)
+            saved=continuation_checkpoint(store,mode,saved_roots)
+            requested=set(saved.get("video_requested",["cpu"]))
+            gpu_mode=next((key for key,slots in VIDEO_MODES.items() if set(slots)==requested),"cpu")
+            args={**args,"gpu_mode":gpu_mode,"index_mode":saved.get("index_mode","full"),"archive_worker":bool(saved.get("archive_worker")),"intel_backend":saved.get("intel_backend","vaapi"),"resident":bool(saved.get("resident"))}
+            action="quick" if mode=="quick" else "full"
         patterns=marker_patterns(settings.get("ignoreMarkers"))
         if action=="reclassify_markers":
             return reclassify_markers(store,patterns)
@@ -2586,7 +2780,7 @@ def main(payload):
                 raise ValueError("Invalid decoder timeout")
             return run_tolerant_review(store,binary(general.get("ffprobePath"),"ffprobe"),binary(general.get("ffmpegPath"),"ffmpeg"),threads,timeout)
         configured=(settings.get("roots") or "").strip()
-        roots=normalize_roots([p.strip() for p in configured.replace("\n",";").split(";") if p.strip()]
+        roots=saved_roots if continuing else normalize_roots([p.strip() for p in configured.replace("\n",";").split(";") if p.strip()]
              if configured else [x["path"] for x in general.get("stashes",[])], state_dir)
         threads=max(1,min(16,int(settings.get("threads") or 2)))
         timeout=float(settings.get("timeoutHours") or 0)*3600
@@ -2624,9 +2818,9 @@ def main(payload):
         if index_mode not in INDEX_MODES:
             raise ValueError("Invalid Stash cross-check mode")
         skip_index=RESUME_ACTIONS.get(action,("full",False,False))[2]
-        index_api=api.index_client() if index_mode!="none" and not skip_index else api
-        result=scan(store,roots,index_api,action,ffprobe,ffmpeg,threads,timeout,parallel=not bool(settings.get("sequentialIndex",False)),gpus=tuple(gpus),devices=devices,patterns=patterns,requested=requested,index_mode=index_mode,cpu_video="cpu" in selected,archive_worker=archive_worker)
-        if index_mode=="full" and action not in RESUME_ACTIONS and action!="quick" and settings.get("tagAfterScan") and result and result["complete"] and result["index_complete"]:
+        index_api=api.index_client() if index_mode!="none" and (continuing or not skip_index) else api
+        result=scan(store,roots,index_api,action,ffprobe,ffmpeg,threads,timeout,parallel=not bool(settings.get("sequentialIndex",False)),gpus=tuple(gpus),devices=devices,patterns=patterns,requested=requested,index_mode=index_mode,cpu_video="cpu" in selected,archive_worker=archive_worker,continuing=continuing,background=background)
+        if not background and not continuing and index_mode=="full" and action not in RESUME_ACTIONS and action!="quick" and settings.get("tagAfterScan") and result and result["complete"] and result["index_complete"]:
             result.update(apply_tags(store,api,bool(settings.get("tagPassed",False))))
         progress(1)
         return result
@@ -2638,6 +2832,17 @@ if __name__=="__main__":
     def interrupted(sig, frame):
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM,interrupted)
+    if len(sys.argv)==3 and sys.argv[1]=="--background":
+        def stop_once(sig,frame):
+            # A second click or repeated signal must not interrupt cleanup.
+            signal.signal(signal.SIGUSR1,signal.SIG_IGN)
+            signal.signal(signal.SIGTERM,signal.SIG_IGN)
+            if sig==signal.SIGUSR1: raise PauseRequested()
+            raise KeyboardInterrupt()
+        signal.signal(signal.SIGUSR1,stop_once)
+        signal.signal(signal.SIGTERM,stop_once)
+        background_main(json.load(sys.stdin),int(sys.argv[2]))
+        sys.exit(0)
     if sys.argv[1:]==["--media-worker"]:
         try:
             print(json.dumps(media_worker(json.load(sys.stdin)),ensure_ascii=True),flush=True)
